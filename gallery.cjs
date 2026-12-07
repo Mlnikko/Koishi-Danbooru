@@ -2,7 +2,7 @@
 const { setTimeout: delay } = require('node:timers/promises');
 const gallery = 'https://danbooru.donmai.us';
 const ratingLabels = { g: 'G · General（一般）', s: 'S · Sensitive（敏感）', q: 'Q · Questionable（存疑）', e: 'E · Explicit（露骨）' };
-const defaultAnimeAllowedRatings = ['g', 's', 'q'];
+const defaultRatings = ['g', 's', 'q'];
 const userAgent = 'Koishi-Danbooru (https://github.com/Mlnikko/Koishi-Danbooru)';
 const mediaUrl = /^https:\/\/cdn\.donmai\.us\/(?:original|sample)\/[\w/-]+\.(?:jpe?g|png)$/i;
 const maxImageBytes = 5_000_000;
@@ -25,8 +25,8 @@ function queryFailure(err, allowSyntax = false) {
 
 function deliveryFailure(err, logger, label) {
   const code = Number(err.response?.data?.code);
-  logger?.warn(`${label}发送失败：` + (Number.isSafeInteger(code) ? `QQ 错误码 ${code}` : err.message));
-  return 'QQ 未确认图片发送，请稍后再抽。';
+  logger?.warn(`${label}发送失败：` + (Number.isSafeInteger(code) ? `错误码 ${code}` : err.message));
+  return '图片发送未获确认，请稍后再试。';
 }
 
 function originalCredit(art) {
@@ -89,7 +89,7 @@ function getJson(path, params = {}, deadline = performance.now() + 15000, allowM
   return request(gallery + path + (query ? '?' + query : ''), deadline, response => response.json(), 'application/json', allowMissing);
 }
 
-function allowedArtwork(art, excludedTags, allowedRatings = defaultAnimeAllowedRatings) {
+function allowedArtwork(art, excludedTags, allowedRatings = defaultRatings) {
   if (!allowedRatings.includes(art?.rating) || !Number.isSafeInteger(art.id)
     || art.id <= 0 || art.is_deleted || art.is_banned || art.is_pending || /(?:^|\s)ai[-_](?:generated|assisted)(?:\s|$)/i.test(art.tag_string || '')) return false;
   if (excludedTags.size && (typeof art.tag_string !== 'string' || !art.tag_string.trim()
@@ -97,7 +97,7 @@ function allowedArtwork(art, excludedTags, allowedRatings = defaultAnimeAllowedR
   return true;
 }
 
-async function readArtwork(art, excludedTags, deadline = performance.now() + 15000, allowedRatings = defaultAnimeAllowedRatings) {
+async function readArtwork(art, excludedTags, deadline = performance.now() + 15000, allowedRatings = defaultRatings) {
   if (!allowedArtwork(art, excludedTags, allowedRatings)) return;
   const urls = [...new Set([art.large_file_url, art.file_url].filter(value => typeof value === 'string' && mediaUrl.test(value)))];
   let image;
@@ -128,6 +128,6 @@ async function fetchPopular(date, scale, limit, page = 1, deadline) {
 }
 
 module.exports = {
-  ratingLabels, defaultAnimeAllowedRatings, brief, queryFailure, deliveryFailure,
+  ratingLabels, defaultRatings, brief, queryFailure, deliveryFailure,
   getJson, allowedArtwork, originalCredit, readArtwork, lastClosedChart, fetchPopular,
 };

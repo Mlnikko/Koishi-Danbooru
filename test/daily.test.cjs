@@ -43,8 +43,8 @@ function setup(t, settings = {}) {
   };
   function load(options = {}) {
     const events = {};
-    const config = plugin.Config({ animeDailyPush: [{ groupId: group, time: '09:30', count: 3 }], ...settings, ...options });
-    plugin.apply({ baseDir: root, bots: [bot], filter: () => true, middleware() {}, inject() {},
+    const config = plugin.Config({ dailyPush: [{ groupId: group, time: '09:30', count: 3 }], ...settings, ...options });
+    plugin.apply({ baseDir: root, bots: [bot], filter: () => true, set() {},
       logger: () => ({ info() {}, warn: message => warnings.push(message) }),
       on: (event, fn) => { events[event] = fn; }, setTimeout: fn => { events.start = fn; }, setInterval: fn => { events.tick = fn; },
     }, config);
@@ -59,7 +59,7 @@ function setup(t, settings = {}) {
 }
 
 test('Shanghai schedules use the latest closed New York chart, filter the raw top ten and honor each group limit', async t => {
-  const s = setup(t, { animeDailyPush: [
+  const s = setup(t, { dailyPush: [
     { groupId: 'first', time: '09:30', count: 2 }, { groupId: 'second', time: '09:30', count: 10 },
     { groupId: 'evening', time: '20:00', count: 1 },
   ] });
@@ -110,7 +110,7 @@ test('lost QQ receipts consume one slot and a restart resumes the remainder with
 });
 
 test('confirmed QQ rejection can be retried, and disposing during upload prevents a late message', async t => {
-  const s = setup(t, { animeDailyPush: [{ groupId: 'group', time: '09:30', count: 1 }] });
+  const s = setup(t, { dailyPush: [{ groupId: 'group', time: '09:30', count: 1 }] });
   s.add(1);
   s.at('2026-12-07T09:30:00+08:00');
   const send = s.bot.internal.sendMessage;
@@ -130,16 +130,14 @@ test('confirmed QQ rejection can be retried, and disposing during upload prevent
   assert.equal(s.messages.length, 1);
 });
 
-test('empty or disabled schedules stay idle and malformed times and counts are rejected', t => {
+test('empty schedules stay idle and malformed times, counts and duplicate groups are rejected', t => {
   const s = setup(t);
-  assert.equal(s.load({ animeDailyPush: [] }).tick, undefined);
-  assert.equal(s.load({ enableAnime: false }).tick, undefined);
+  assert.equal(s.load({ dailyPush: [] }).tick, undefined);
   for (const args of [{ time: '24:00' }, { count: 0 }, { count: 11 }, { count: 1.5 }, { groupId: '*' }]) {
-    assert.throws(() => plugin.Config({ animeDailyPush: [{ groupId: 'group', ...args }] }));
+    assert.throws(() => plugin.Config({ dailyPush: [{ groupId: 'group', ...args }] }));
   }
-  assert.throws(() => s.load({ animeDailyPush: [{ groupId: 'same' }, { groupId: 'same' }] }), /每个 QQ 群/);
-  assert.throws(() => s.load({ enableAnime: false, animeDailyPush: [{ groupId: 'same' }, { groupId: 'same' }] }), /每个 QQ 群/);
-  assert.throws(() => s.load({ animeAllowedRatings: [], animeDailyPush: [{ groupId: 'same' }, { groupId: 'same' }] }), /每个 QQ 群/);
+  assert.throws(() => s.load({ dailyPush: [{ groupId: 'same' }, { groupId: 'same' }] }), /每个 QQ 群/);
+  assert.throws(() => s.load({ ratings: [], dailyPush: [{ groupId: 'same' }, { groupId: 'same' }] }), /每个 QQ 群/);
 });
 
 test('hot-loading in an already running Koishi app sends the due chart to the selected group', async t => {
@@ -166,7 +164,7 @@ test('hot-loading in an already running Koishi app sends the due chart to the se
       sendMessage: async (id, body) => { received({ id, body }); return { id: 'sent' }; } };
   });
   await app.start();
-  app.channel('target').plugin(plugin, { animeDailyPush: [{ groupId: 'target', time: '00:00' }] });
+  app.channel('target').plugin(plugin, { dailyPush: [{ groupId: 'target', time: '00:00' }] });
   await app.lifecycle.flush();
   let timer;
   try {
@@ -180,7 +178,7 @@ test('hot-loading in an already running Koishi app sends the due chart to the se
 });
 
 test('daily delivery applies the selected ratings and retains original ranks', async t => {
-  const s = setup(t, { animeAllowedRatings: ['s', 'e'] });
+  const s = setup(t, { ratings: ['s', 'e'] });
   for (const [i, rating] of ['q', 'e', 'g', 's'].entries()) s.add(i + 1, { rating });
   s.at('2026-12-07T09:30:00+08:00');
   const app = s.load();
@@ -188,11 +186,11 @@ test('daily delivery applies the selected ratings and retains original ranks', a
   assert.deepEqual(s.messages.map(([, msg]) => msg.match(/日榜第 (\d+) 名/)[1]), ['2', '4']);
   assert.deepEqual(s.uploads.map(([, file]) => file), ['danbooru-2.jpg', 'danbooru-4.jpg']);
   app.dispose();
-  assert.equal(s.load({ animeAllowedRatings: [] }).tick, undefined);
+  assert.equal(s.load({ ratings: [] }).tick, undefined);
 });
 
 test('bot coming online wakes deferred delivery immediately and large images use chunked upload', async t => {
-  const s = setup(t, { animeDailyPush: [{ groupId: 'group-openid', time: '09:30', count: 1 }] });
+  const s = setup(t, { dailyPush: [{ groupId: 'group-openid', time: '09:30', count: 1 }] });
   s.add(1);
   s.at('2026-12-07T09:30:00+08:00');
   s.bot.status = 0; // Still connecting at startup.
@@ -221,7 +219,7 @@ test('bot coming online wakes deferred delivery immediately and large images use
 });
 
 test('shrinking count below already consumed slots writes the done marker', async t => {
-  const s = setup(t, { animeDailyPush: [{ groupId: 'group-openid', time: '09:30', count: 2 }] });
+  const s = setup(t, { dailyPush: [{ groupId: 'group-openid', time: '09:30', count: 2 }] });
   s.add(1); s.add(2);
   s.at('2026-12-07T09:30:00+08:00');
   const send = s.bot.internal.sendMessage;
@@ -234,7 +232,7 @@ test('shrinking count below already consumed slots writes the done marker', asyn
   await app.start();
   app.dispose();
   s.bot.internal.sendMessage = send;
-  const shrunk = s.load({ animeDailyPush: [{ groupId: 'group-openid', time: '09:30', count: 1 }] });
+  const shrunk = s.load({ dailyPush: [{ groupId: 'group-openid', time: '09:30', count: 1 }] });
   await shrunk.start();
   assert.deepEqual(s.charts, ['2026-12-05']);
   assert.equal(s.messages.length, 1);

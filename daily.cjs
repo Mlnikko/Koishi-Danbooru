@@ -43,13 +43,13 @@ async function upload(session, image, id) {
   return { file_info: file.file_info };
 }
 
-function startDailyAnime(ctx, rows, root, excludedTags, logger, allowedRatings) {
+function startDailyPush(ctx, rows, root, excludedTags, logger, allowedRatings) {
   const active = new Set(), finished = new Map(), retryAt = new Map();
   let closed = false, ready = false;
   if (new Set(rows.map(row => row.groupId)).size !== rows.length) throw Error('每个 QQ 群只能配置一条日榜投放计划');
 
   async function deliver(row, day, chart, loadPosts) {
-    const dir = path.join(root, 'anime-daily', row.groupId, day);
+    const dir = path.join(root, 'daily', row.groupId, day);
     const done = path.join(dir, 'done');
     if (fs.existsSync(done)) return true;
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -140,4 +140,4 @@ function startDailyAnime(ctx, rows, root, excludedTags, logger, allowedRatings) 
   ctx.setInterval(tick, 30000);
 }
 
-module.exports = { startDailyAnime };
+module.exports = { startDailyPush };
