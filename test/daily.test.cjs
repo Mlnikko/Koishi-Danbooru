@@ -138,6 +138,8 @@ test('empty or disabled schedules stay idle and malformed times and counts are r
     assert.throws(() => plugin.Config({ animeDailyPush: [{ groupId: 'group', ...args }] }));
   }
   assert.throws(() => s.load({ animeDailyPush: [{ groupId: 'same' }, { groupId: 'same' }] }), /每个 QQ 群/);
+  assert.throws(() => s.load({ enableAnime: false, animeDailyPush: [{ groupId: 'same' }, { groupId: 'same' }] }), /每个 QQ 群/);
+  assert.throws(() => s.load({ animeAllowedRatings: [], animeDailyPush: [{ groupId: 'same' }, { groupId: 'same' }] }), /每个 QQ 群/);
 });
 
 test('hot-loading in an already running Koishi app sends the due chart to the selected group', async t => {
@@ -175,4 +177,65 @@ test('hot-loading in an already running Koishi app sends the due chart to the se
     assert.equal(result.body.msg_type, 7);
     assert.match(result.body.content, /日榜第 1 名/);
   } finally { clearTimeout(timer); }
+});
+
+test('daily delivery applies the selected ratings and retains original ranks', async t => {
+  const s = setup(t, { animeAllowedRatings: ['s', 'e'] });
+  for (const [i, rating] of ['q', 'e', 'g', 's'].entries()) s.add(i + 1, { rating });
+  s.at('2026-12-07T09:30:00+08:00');
+  const app = s.load();
+  await app.start();
+  assert.deepEqual(s.messages.map(([, msg]) => msg.match(/日榜第 (\d+) 名/)[1]), ['2', '4']);
+  assert.deepEqual(s.uploads.map(([, file]) => file), ['danbooru-2.jpg', 'danbooru-4.jpg']);
+  app.dispose();
+  assert.equal(s.load({ animeAllowedRatings: [] }).tick, undefined);
+});
+
+test('bot coming online wakes deferred delivery immediately and large images use chunked upload', async t => {
+  const s = setup(t, { animeDailyPush: [{ groupId: 'group-openid', time: '09:30', count: 1 }] });
+  s.add(1);
+  s.at('2026-12-07T09:30:00+08:00');
+  s.bot.status = 0; // Still connecting at startup.
+  let chunked = 0;
+  s.bot.config = { uploadThreshold: 10 };
+  s.bot.constructor = {
+    MessageEncoder: class {
+      async chunkedUpload(type, name, bytes, sendNow) {
+        chunked++;
+        assert.equal(type, 1);
+        assert.equal(name, 'danbooru-1.jpg');
+        assert.equal(bytes.length, 40);
+        assert.equal(sendNow, false);
+        return { file_info: 'stored' };
+      }
+    },
+  };
+  const app = s.load();
+  await app.start();
+  assert.equal(s.messages.length, 0);
+  assert.match(s.warnings[0], /没有匹配到已上线/);
+  s.bot.status = 1;
+  await app['bot-status-updated'](s.bot);
+  assert.equal(chunked, 1);
+  assert.equal(s.messages.length, 1);
+});
+
+test('shrinking count below already consumed slots writes the done marker', async t => {
+  const s = setup(t, { animeDailyPush: [{ groupId: 'group-openid', time: '09:30', count: 2 }] });
+  s.add(1); s.add(2);
+  s.at('2026-12-07T09:30:00+08:00');
+  const send = s.bot.internal.sendMessage;
+  let calls = 0;
+  s.bot.internal.sendMessage = async (...args) => {
+    if (++calls === 2) throw Error('lost');
+    return send(...args);
+  };
+  const app = s.load();
+  await app.start();
+  app.dispose();
+  s.bot.internal.sendMessage = send;
+  const shrunk = s.load({ animeDailyPush: [{ groupId: 'group-openid', time: '09:30', count: 1 }] });
+  await shrunk.start();
+  assert.deepEqual(s.charts, ['2026-12-05']);
+  assert.equal(s.messages.length, 1);
 });

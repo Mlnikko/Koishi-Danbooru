@@ -2,18 +2,10 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { Universal } = require('koishi');
-const { fetchDailyTopTen, readArtwork } = require('./anime.cjs');
+const { fetchPopular, readArtwork, lastClosedChart } = require('./gallery.cjs');
 const { writeAtomic } = require('./state.cjs');
 
-const galleryDate = new Intl.DateTimeFormat('en-CA', {
-  timeZone: 'America/New_York', year: 'numeric', month: '2-digit', day: '2-digit',
-});
 const beijingDay = timestamp => new Date(timestamp + 8 * 3600000).toISOString().slice(0, 10);
-
-function lastClosedChart(scheduledAt) {
-  const { year, month, day } = Object.fromEntries(galleryDate.formatToParts(scheduledAt).map(part => [part.type, part.value]));
-  return new Date(Date.UTC(+year, month - 1, day - 1)).toISOString().slice(0, 10);
-}
 
 async function withTimeout(promise) {
   let timer;
@@ -25,7 +17,8 @@ async function withTimeout(promise) {
 }
 
 function groupSession(ctx, row) {
-  const sessions = ctx.bots.filter(bot => bot.platform === 'qq' && (!row.botId || bot.selfId === row.botId))
+  const targetBot = row.botId?.trim();
+  const sessions = ctx.bots.filter(bot => bot.platform === 'qq' && (!targetBot || bot.selfId === targetBot))
     .map(bot => bot.session({ type: 'send', channel: { id: row.groupId, type: Universal.Channel.Type.TEXT }, guild: { id: row.groupId } }))
     .filter(session => ctx.filter(session));
   if (sessions.length > 1) throw Error('匹配到多个 QQ 机器人，请在该群的日榜配置中指定 botId');
@@ -37,7 +30,7 @@ async function upload(session, image, id) {
   const { bot, channelId } = session;
   const name = 'danbooru-' + id + (image.mime === 'image/png' ? '.png' : '.jpg');
   let file;
-  if (image.bytes.length > (bot.config.uploadThreshold ?? 3000000)) {
+  if (image.bytes.length > (bot.config?.uploadThreshold ?? 3000000)) {
     const encoder = new bot.constructor.MessageEncoder(bot, channelId, undefined, { session });
     encoder.session = session;
     file = await withTimeout(encoder.chunkedUpload(1, name, image.bytes, false));
@@ -50,9 +43,9 @@ async function upload(session, image, id) {
   return { file_info: file.file_info };
 }
 
-function startDailyAnime(ctx, rows, root, excludedTags, logger) {
+function startDailyAnime(ctx, rows, root, excludedTags, logger, allowedRatings) {
   const active = new Set(), finished = new Map(), retryAt = new Map();
-  let closed = false;
+  let closed = false, ready = false;
   if (new Set(rows.map(row => row.groupId)).size !== rows.length) throw Error('每个 QQ 群只能配置一条日榜投放计划');
 
   async function deliver(row, day, chart, loadPosts) {
@@ -64,7 +57,10 @@ function startDailyAnime(ctx, rows, root, excludedTags, logger) {
     const used = new Set();
     const slots = fs.readdirSync(dir).filter(name => /^(?:[1-9]|10)\.json$/.test(name));
     for (const slot of slots) used.add(JSON.parse(fs.readFileSync(path.join(dir, slot), 'utf8')));
-    if (slots.length >= row.count) return true;
+    if (slots.length >= row.count) {
+      writeAtomic(done, String(slots.length));
+      return true;
+    }
     const session = groupSession(ctx, row);
     const posts = await loadPosts(chart);
     let count = slots.length, nextSlot = 1, imageError;
@@ -73,7 +69,7 @@ function startDailyAnime(ctx, rows, root, excludedTags, logger) {
       if (!current()) return false;
       if (used.has(post?.id)) continue;
       let image;
-      try { image = await readArtwork(post, excludedTags); }
+      try { image = await readArtwork(post, excludedTags, undefined, allowedRatings); }
       catch (err) {
         // An inaccessible CDN file must not prevent lower-ranked works from being delivered.
         if (err.cause?.status !== 403) imageError = err;
@@ -114,7 +110,7 @@ function startDailyAnime(ctx, rows, root, excludedTags, logger) {
     const now = Date.now(), day = beijingDay(now);
     const charts = new Map();
     const loadPosts = date => {
-      if (!charts.has(date)) charts.set(date, fetchDailyTopTen(date));
+      if (!charts.has(date)) charts.set(date, fetchPopular(date, 'day', 10));
       return charts.get(date);
     };
     await Promise.all(rows.map(async row => {
@@ -131,8 +127,16 @@ function startDailyAnime(ctx, rows, root, excludedTags, logger) {
     }));
   }
   ctx.on('dispose', () => { closed = true; });
+  ctx.on('bot-status-updated', bot => {
+    if (closed || bot?.platform !== 'qq' || bot.status !== Universal.Status.ONLINE) return;
+    for (const row of rows) {
+      const targetBot = row.botId?.trim();
+      if (!targetBot || targetBot === bot.selfId) retryAt.delete(row.groupId);
+    }
+    if (ready) return tick();
+  });
   // On hot load Koishi installs the scope filter after the ready hook returns.
-  ctx.on('ready', () => { ctx.setTimeout(tick, 0); });
+  ctx.on('ready', () => { ready = true; ctx.setTimeout(tick, 0); });
   ctx.setInterval(tick, 30000);
 }
 

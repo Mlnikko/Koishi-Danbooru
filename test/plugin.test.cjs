@@ -194,7 +194,7 @@ test('/anime reports invalid input, empty searches, filtered draws and service f
   await send('alice', '/anime snow');
   assert.match(sent.at(-1), /没抽到符合这些标签/);
   await send('alice', '/anime search snow');
-  assert.match(sent.at(-1), /图库暂时不可用/);
+  assert.match(sent.at(-1), /过于频繁/);
   assert.equal(request.mock.callCount(), 6);
 });
 
@@ -209,7 +209,7 @@ test('/anime skips explicit, AI-tagged and foreign media before reporting an una
   await send('alice', '/anime');
   assert.equal(request.mock.callCount(), 4);
   assert.ok(request.mock.calls.every(call => call.arguments[0].startsWith('https://danbooru.donmai.us/posts/random.json?')));
-  assert.deepEqual(sent, ['二次元图库暂时不可用，请稍后再抽。', '二次元图库暂时不可用，请稍后再抽。']);
+  assert.deepEqual(sent, ['二次元图库暂时不可用，请稍后再抽。', '图库查询过于频繁，请稍后再试。']);
 });
 
 test('loading and removing the bridge switches command routing', async t => {
@@ -258,4 +258,122 @@ test('config can disable anime draws and the bridge button', async t => {
   });
   await app.lifecycle.flush();
   assert.deepEqual(names, []);
+});
+
+test('gallery browsing shares standalone and bridge routing, escapes text and waits for the image receipt', async t => {
+  const { app, send, sent } = await setup(t, { allowedUsers: ['alice'], animeAllowedRatings: ['e'] });
+  const file = 'https://cdn.donmai.us/original/art.jpg';
+  const bytes = Buffer.alloc(40);
+  bytes.set([0xff, 0xd8, 0xff]);
+  const post = { id: 42, file_url: file, rating: 'e', tag_string: 'scenery' };
+  const requests = t.mock.method(globalThis, 'fetch', async url => {
+    if (url === file) return new Response(bytes);
+    const { pathname } = new URL(url);
+    if (pathname === '/posts/42.json') return Response.json(post);
+    if (pathname === '/comments.json') return Response.json([{ post_id: 42, body: '<at id="bot"/>' }]);
+    assert.equal(pathname, '/tags.json');
+    return new Response(null, { status: 429 });
+  });
+  await send('outsider', '/anime --post 42');
+  await send('alice', '/anime --help', false);
+  assert.equal(requests.mock.callCount(), 0);
+  const session = await send('alice', '/anime --comments 42');
+  assert.match(sent[0], /&lt;at/);
+  await send('alice', '/anime --tags snow');
+  assert.match(sent[1], /过于频繁/);
+
+  let command, uploaded = false;
+  app.plugin(ctx => ctx.set('chatgptBridge', {
+    registerImageCommand(spec) { command = spec; return () => {}; },
+    async sendCommandImage(s, data, mime) {
+      assert.equal(s, session);
+      assert.deepEqual(data, bytes);
+      assert.equal(mime, 'image/jpeg');
+      uploaded = true;
+    },
+  }));
+  await app.lifecycle.flush();
+  assert.equal(await command.run(session, '--post 42'), 'Danbooru 图号 42');
+  assert.equal(uploaded, true);
+  assert.equal(sent.length, 2);
+});
+
+test('rating selection filters QQ rankings, direct post access and random draws before download', async t => {
+  const { send, sent } = await setup(t, { allowedUsers: ['alice'], animeAllowedRatings: ['e'] });
+  const file = 'https://cdn.donmai.us/original/art.jpg';
+  const image = Buffer.alloc(40);
+  image.set([0xff, 0xd8, 0xff]);
+  const posts = ['g', 'e', 'e'].map((rating, i) => ({
+    id: i + 1, rating, tag_string: i === 1 ? 'snow furry' : 'snow', file_url: file,
+  }));
+  let draws = 0, downloads = 0;
+  t.mock.method(globalThis, 'fetch', async input => {
+    if (input === file) { downloads++; return new Response(image); }
+    const url = new URL(input);
+    if (url.pathname === '/explore/posts/popular.json') return Response.json(posts);
+    if (url.pathname === '/posts/random.json') {
+      assert.equal(url.searchParams.get('tags'), 'rating:e snow -male_focus');
+      return Response.json(posts[draws++]);
+    }
+    const match = /^\/posts\/([1-3])\.json$/.exec(url.pathname);
+    assert.ok(match, url.pathname);
+    return Response.json(posts[Number(match[1]) - 1]);
+  });
+  await send('alice', '/anime --popular');
+  assert.match(sent.at(-1), /3\. \/anime --post 3 · E/);
+  assert.doesNotMatch(sent.at(-1), /--post [12]/);
+  await send('alice', '/anime --post 1');
+  assert.match(sent.at(-1), /已被过滤/);
+  assert.equal(downloads, 0);
+  await send('alice', '/anime --post 3');
+  assert.equal(sent.at(-1), 'Danbooru 图号 3');
+  await send('alice', '/anime snow');
+  assert.equal(sent.at(-1), 'Danbooru 图号 3');
+  assert.equal(draws, 3);
+  assert.equal(downloads, 2);
+});
+
+test('rating selections translate to gallery filters and an empty selection pauses draws', async t => {
+  const { drawAnime } = require('../anime.cjs');
+  assert.deepEqual(plugin.Config({}).animeAllowedRatings, ['g', 's', 'q']);
+  assert.throws(() => plugin.Config({ animeAllowedRatings: ['x'] }));
+  const queries = [];
+  t.mock.method(globalThis, 'fetch', async input => {
+    queries.push(new URL(input).searchParams.get('tags'));
+    return new Response(null, { status: 404 });
+  });
+  for (const ratings of [['g', 'e'], ['g', 's', 'q', 'e']]) {
+    await drawAnime({}, console, 'sky snow', undefined, [], ratings);
+  }
+  const { send, sent } = await setup(t, { allowedUsers: ['alice'], animeAllowedRatings: [] });
+  await send('alice', '/anime');
+  assert.match(sent.at(-1), /未启用任何作品分级/);
+  await send('alice', '/anime --help');
+  assert.match(sent.at(-1), /当前作品分级 全部关闭/);
+  assert.deepEqual(queries, ['-rating:s -rating:q sky snow', 'sky snow']);
+});
+
+test('search filters excluded tags, duplicate draw tags deduplicate and missing large_file_url falls back to file_url', async t => {
+  const { send, sent } = await setup(t, { allowedUsers: ['alice'], animeExcludedTags: ['furry'] });
+  const large = 'https://cdn.donmai.us/sample/sample-art.jpg';
+  const original = 'https://cdn.donmai.us/original/art.jpg';
+  const image = Buffer.alloc(40);
+  image.set([0xff, 0xd8, 0xff]);
+  const queries = [];
+  t.mock.method(globalThis, 'fetch', async input => {
+    if (input === large) return new Response(null, { status: 404 });
+    if (input === original) return new Response(image);
+    const url = new URL(input);
+    if (url.pathname === '/autocomplete.json') {
+      assert.equal(url.searchParams.get('limit'), '10');
+      return Response.json([{ value: 'furry' }, { value: 'cat_ears' }]);
+    }
+    queries.push(url.searchParams.get('tags'));
+    return Response.json({ id: 77, rating: 'g', tag_string: 'cat_ears', large_file_url: large, file_url: original });
+  });
+  await send('alice', '/anime search cat');
+  assert.equal(sent.at(-1), '发送任一命令即可按标签抽图\n/anime cat_ears');
+  await send('alice', '/anime cat_ears CAT_EARS');
+  assert.deepEqual(queries, ['-rating:e cat_ears -furry']);
+  assert.equal(sent.at(-1), 'Danbooru 图号 77');
 });
