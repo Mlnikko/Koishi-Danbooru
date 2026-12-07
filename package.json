@@ -1,0 +1,20 @@
+{
+  "name": "koishi-plugin-danbooru",
+  "version": "0.1.0",
+  "description": "QQ 中的 Danbooru 标签抽图与每日热门日榜定时群投放",
+  "main": "index.cjs",
+  "files": ["index.cjs", "anime.cjs", "daily-anime.cjs", "state.cjs"],
+  "scripts": { "test": "node --test" },
+  "engines": { "node": ">=20" },
+  "peerDependencies": { "koishi": "^4.18.0" },
+  "devDependencies": { "koishi": "4.18.11" },
+  "keywords": ["koishi", "danbooru", "qq"],
+  "license": "MIT",
+  "author": "Mlnikko",
+  "repository": { "type": "git", "url": "git+https://github.com/Mlnikko/Koishi-Danbooru.git" },
+  "publishConfig": { "access": "public", "registry": "https://registry.npmjs.org" },
+  "koishi": {
+    "description": { "zh": "QQ 随机抽取 Danbooru 插画，按标签搜索，按日榜前十定时投放到指定群。" },
+    "service": { "optional": ["chatgptBridge"] }
+  }
+}

@@ -1,0 +1,140 @@
+'use strict';
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const plugin = require('..');
+
+function setup(t, settings = {}) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'danbooru-daily-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  let now = Date.parse('2026-12-07T09:29:59+08:00');
+  t.mock.method(Date, 'now', () => now);
+  const posts = [], charts = [], messages = [], uploads = [], warnings = [];
+  const image = Buffer.alloc(40);
+  image.set([0xff, 0xd8, 0xff]);
+  t.mock.method(globalThis, 'fetch', async input => {
+    const url = new URL(input);
+    if (url.hostname === 'cdn.donmai.us') return new Response(image);
+    assert.equal(url.pathname, '/explore/posts/popular.json');
+    assert.equal(url.searchParams.get('scale'), 'day');
+    assert.equal(url.searchParams.get('limit'), '10');
+    charts.push(url.searchParams.get('date'));
+    return Response.json(posts);
+  });
+  const group = 'group-openid';
+  const bot = { selfId: 'bot', platform: 'qq', status: 1, config: {},
+    session: event => ({ event, bot, channelId: event.channel.id }),
+    internal: {
+      async sendFileGuild(id, data) {
+        assert.equal(data.srv_send_msg, false);
+        uploads.push([id, data.file_name]);
+        return { file_info: 'stored' };
+      },
+      async sendMessage(id, data) {
+        assert.equal(data.msg_type, 7);
+        assert.deepEqual(data.media, { file_info: 'stored' });
+        assert.ok(!('msg_id' in data) && !('event_id' in data));
+        messages.push([id, data.content]);
+        return { id: 'sent' };
+      },
+    },
+  };
+  function load(options = {}) {
+    const events = {};
+    const config = plugin.Config({ animeDailyPush: [{ groupId: group, time: '09:30', count: 3 }], ...settings, ...options });
+    plugin.apply({ baseDir: root, bots: [bot], filter: () => true, middleware() {}, inject() {},
+      logger: () => ({ info() {}, warn: message => warnings.push(message) }),
+      on: (event, fn) => { events[event] = fn; }, setInterval: fn => { events.tick = fn; },
+    }, config);
+    return events;
+  }
+  function add(id, extra = {}) {
+    posts.push({ id, rating: 'g', tag_string: 'scenery', file_url: 'https://cdn.donmai.us/original/' + id + '.jpg', ...extra });
+  }
+  return { load, add, charts, uploads, messages, warnings, bot, group,
+    at: time => { now = Date.parse(time); } };
+}
+
+test('Shanghai schedules use the latest closed New York chart, filter the raw top ten and honor each group limit', async t => {
+  const s = setup(t, { animeDailyPush: [
+    { groupId: 'first', time: '09:30', count: 2 }, { groupId: 'second', time: '09:30', count: 10 },
+    { groupId: 'evening', time: '20:00', count: 1 },
+  ] });
+  s.add(1, { rating: 'e' }); s.add(2, { tag_string: 'furry' }); s.add(3, { tag_string: 'ai_assisted' });
+  s.add(4, { is_pending: true }); s.add(5); s.add(6, { file_url: 'https://other.invalid/image.jpg' });
+  s.add(7); s.add(7); s.add(9, { is_banned: true }); s.add(10); s.add(11);
+  const app = s.load();
+  await app.ready();
+  assert.deepEqual(s.charts, []);
+  s.at('2026-12-07T09:30:00+08:00');
+  await Promise.all([app.tick(), app.tick()]);
+  assert.deepEqual(s.charts, ['2026-12-05']);
+  function ranks(group) {
+    return s.messages.filter(([id]) => id === group).map(([, content]) => Number(content.match(/第 (\d+) 名/)[1]));
+  }
+  assert.deepEqual(ranks('first'), [5, 7]);
+  assert.deepEqual(ranks('second'), [5, 7, 10]);
+  assert.deepEqual(ranks('evening'), []);
+  app.dispose();
+  s.at('2026-12-07T21:00:00+08:00');
+  const restarted = s.load();
+  await restarted.ready();
+  assert.deepEqual(s.charts, ['2026-12-05', '2026-12-06']);
+  assert.deepEqual(ranks('first'), [5, 7]);
+  assert.deepEqual(ranks('evening'), [5]);
+  assert.deepEqual(s.warnings, []);
+});
+
+test('lost QQ receipts consume one slot and a restart resumes the remainder without resending', async t => {
+  const s = setup(t);
+  for (const id of [1, 2, 3, 4]) s.add(id);
+  s.at('2026-06-08T10:00:00+08:00');
+  const send = s.bot.internal.sendMessage;
+  let submissions = 0;
+  s.bot.internal.sendMessage = async (...args) => {
+    if (++submissions === 2) throw Error('connection lost');
+    return send(...args);
+  };
+  const app = s.load();
+  await app.ready();
+  assert.match(s.warnings[0], /未确认送达/);
+  app.dispose();
+  const next = s.load();
+  await next.ready();
+  assert.deepEqual(s.uploads.map(([, file]) => file), ['danbooru-1.jpg', 'danbooru-2.jpg', 'danbooru-3.jpg']);
+  assert.equal(submissions, 3);
+  assert.deepEqual(s.charts, ['2026-06-06', '2026-06-06']);
+});
+
+test('confirmed QQ rejection can be retried, and disposing during upload prevents a late message', async t => {
+  const s = setup(t, { animeDailyPush: [{ groupId: 'group', time: '09:30', count: 1 }] });
+  s.add(1);
+  s.at('2026-12-07T09:30:00+08:00');
+  const send = s.bot.internal.sendMessage;
+  s.bot.internal.sendMessage = async () => { throw Object.assign(Error('denied'), { response: { status: 403, data: { code: 400001 } } }); };
+  const app = s.load();
+  await app.ready();
+  assert.match(s.warnings[0], /400001/);
+  s.bot.internal.sendMessage = send;
+  await app.tick();
+  assert.equal(s.uploads.length, 1);
+  s.at('2026-12-07T09:36:00+08:00');
+  await app.tick();
+  assert.equal(s.messages.length, 1);
+  s.at('2026-12-08T09:30:00+08:00');
+  s.bot.internal.sendFileGuild = async () => { app.dispose(); return { file_info: 'late' }; };
+  await app.tick();
+  assert.equal(s.messages.length, 1);
+});
+
+test('empty or disabled schedules stay idle and malformed times and counts are rejected', t => {
+  const s = setup(t);
+  assert.equal(s.load({ animeDailyPush: [] }).tick, undefined);
+  assert.equal(s.load({ enableAnime: false }).tick, undefined);
+  for (const args of [{ time: '24:00' }, { count: 0 }, { count: 11 }, { count: 1.5 }, { groupId: '*' }]) {
+    assert.throws(() => plugin.Config({ animeDailyPush: [{ groupId: 'group', ...args }] }));
+  }
+  assert.throws(() => s.load({ animeDailyPush: [{ groupId: 'same' }, { groupId: 'same' }] }), /每个 QQ 群/);
+});
