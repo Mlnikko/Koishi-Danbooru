@@ -46,8 +46,9 @@ function setup(t, settings = {}) {
     const config = plugin.Config({ animeDailyPush: [{ groupId: group, time: '09:30', count: 3 }], ...settings, ...options });
     plugin.apply({ baseDir: root, bots: [bot], filter: () => true, middleware() {}, inject() {},
       logger: () => ({ info() {}, warn: message => warnings.push(message) }),
-      on: (event, fn) => { events[event] = fn; }, setInterval: fn => { events.tick = fn; },
+      on: (event, fn) => { events[event] = fn; }, setTimeout: fn => { events.start = fn; }, setInterval: fn => { events.tick = fn; },
     }, config);
+    events.ready?.();
     return events;
   }
   function add(id, extra = {}) {
@@ -66,7 +67,7 @@ test('Shanghai schedules use the latest closed New York chart, filter the raw to
   s.add(4, { is_pending: true }); s.add(5); s.add(6, { file_url: 'https://other.invalid/image.jpg' });
   s.add(7); s.add(7); s.add(9, { is_banned: true }); s.add(10); s.add(11);
   const app = s.load();
-  await app.ready();
+  await app.start();
   assert.deepEqual(s.charts, []);
   s.at('2026-12-07T09:30:00+08:00');
   await Promise.all([app.tick(), app.tick()]);
@@ -80,7 +81,7 @@ test('Shanghai schedules use the latest closed New York chart, filter the raw to
   app.dispose();
   s.at('2026-12-07T21:00:00+08:00');
   const restarted = s.load();
-  await restarted.ready();
+  await restarted.start();
   assert.deepEqual(s.charts, ['2026-12-05', '2026-12-06']);
   assert.deepEqual(ranks('first'), [5, 7]);
   assert.deepEqual(ranks('evening'), [5]);
@@ -98,11 +99,11 @@ test('lost QQ receipts consume one slot and a restart resumes the remainder with
     return send(...args);
   };
   const app = s.load();
-  await app.ready();
+  await app.start();
   assert.match(s.warnings[0], /未确认送达/);
   app.dispose();
   const next = s.load();
-  await next.ready();
+  await next.start();
   assert.deepEqual(s.uploads.map(([, file]) => file), ['danbooru-1.jpg', 'danbooru-2.jpg', 'danbooru-3.jpg']);
   assert.equal(submissions, 3);
   assert.deepEqual(s.charts, ['2026-06-06', '2026-06-06']);
@@ -115,7 +116,7 @@ test('confirmed QQ rejection can be retried, and disposing during upload prevent
   const send = s.bot.internal.sendMessage;
   s.bot.internal.sendMessage = async () => { throw Object.assign(Error('denied'), { response: { status: 403, data: { code: 400001 } } }); };
   const app = s.load();
-  await app.ready();
+  await app.start();
   assert.match(s.warnings[0], /400001/);
   s.bot.internal.sendMessage = send;
   await app.tick();
@@ -137,4 +138,41 @@ test('empty or disabled schedules stay idle and malformed times and counts are r
     assert.throws(() => plugin.Config({ animeDailyPush: [{ groupId: 'group', ...args }] }));
   }
   assert.throws(() => s.load({ animeDailyPush: [{ groupId: 'same' }, { groupId: 'same' }] }), /每个 QQ 群/);
+});
+
+test('hot-loading in an already running Koishi app sends the due chart to the selected group', async t => {
+  const { App, Bot } = require('koishi');
+  const app = new App();
+  app.baseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'danbooru-hotload-'));
+  t.after(async () => { await app.stop(); fs.rmSync(app.baseDir, { recursive: true, force: true }); });
+  class QQ extends Bot {
+    async start() { this.online(); }
+    async stop() {}
+  }
+  let received;
+  const delivery = new Promise(resolve => { received = resolve; });
+  const image = Buffer.alloc(40);
+  image.set([0xff, 0xd8, 0xff]);
+  const file = 'https://cdn.donmai.us/original/a.jpg';
+  t.mock.method(globalThis, 'fetch', async url => url === file ? new Response(image) : Response.json([
+    { id: 10, rating: 'g', tag_string: 'solo', file_url: file },
+  ]));
+  app.plugin(ctx => {
+    const bot = new QQ(ctx, {}, 'qq');
+    bot.user = { id: 'sample-bot' };
+    bot.internal = { sendFileGuild: async () => ({ file_info: 'uploaded' }),
+      sendMessage: async (id, body) => { received({ id, body }); return { id: 'sent' }; } };
+  });
+  await app.start();
+  app.channel('target').plugin(plugin, { animeDailyPush: [{ groupId: 'target', time: '00:00' }] });
+  await app.lifecycle.flush();
+  let timer;
+  try {
+    const result = await Promise.race([delivery, new Promise((_, reject) => {
+      timer = setTimeout(() => reject(Error('Scheduled group message was not submitted')), 2500);
+    })]);
+    assert.equal(result.id, 'target');
+    assert.equal(result.body.msg_type, 7);
+    assert.match(result.body.content, /日榜第 1 名/);
+  } finally { clearTimeout(timer); }
 });

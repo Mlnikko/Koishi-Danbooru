@@ -131,7 +131,8 @@ function startDailyAnime(ctx, rows, root, excludedTags, logger) {
     }));
   }
   ctx.on('dispose', () => { closed = true; });
-  ctx.on('ready', tick);
+  // On hot load Koishi installs the scope filter after the ready hook returns.
+  ctx.on('ready', () => { ctx.setTimeout(tick, 0); });
   ctx.setInterval(tick, 30000);
 }
 
