@@ -100,6 +100,7 @@ test('related tags, counts, hot searches, directories, artist profile and wiki f
         assert.equal(params.date, '2026-12-05');
         return Array.from({ length: 8 }, (_, i) => ['term_' + i, 10 - i]);
       case '/artists.json':
+        assert.equal(params['search[order]'], 'post_count');
         assert.equal(params['search[is_deleted]'], 'false');
         assert.equal(params['search[is_banned]'], 'false');
         return [{ id: 9, name: 'kantoku', other_names: ['カントク'] }];
@@ -109,6 +110,7 @@ test('related tags, counts, hot searches, directories, artist profile and wiki f
         assert.equal(params['search[artist_id]'], '9');
         return [{ url: 'https://www.pixiv.net/users/1565632' }];
       case '/pools.json':
+        assert.equal(params['search[order]'], 'post_count');
         return [{ id: 8, name: 'Scenery', post_count: 12 }];
       case '/wiki_pages.json':
         return [{ id: 5655, title: 'hatsune_miku', body: 'Virtual singer\nline2', is_deleted: false }];
@@ -128,9 +130,12 @@ test('related tags, counts, hot searches, directories, artist profile and wiki f
 });
 
 test('empty ratings pause artwork commands without network calls while non-artwork commands work', async t => {
-  const network = gallery(t, path => {
+  const network = gallery(t, (path, params) => {
     if (path === '/counts/posts.json') return { counts: { posts: 12 } };
-    if (path === '/tags.json') return [{ id: 1, name: 'sky', category: 0, post_count: 100 }];
+    if (path === '/tags.json') {
+      assert.equal(params['search[order]'], 'count');
+      return [{ id: 1, name: 'sky', category: 0, post_count: 100 }];
+    }
     assert.fail(path);
   });
   for (const input of ['--posts sky', '--popular', '--viewed', '--pool 8', '--post 42', '--info 42', '--commentary 42']) {

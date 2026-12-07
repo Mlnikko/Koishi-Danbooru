@@ -141,7 +141,7 @@ const directories = {
 
 async function directory(q) {
   const [resource, title, field, fields, format] = directories[q.name];
-  const params = {};
+  const params = { 'search[order]': q.name === 'tags' ? 'count' : 'post_count' };
   if (q.arg) params['search[' + field + ']'] = q.arg;
   if (q.name === 'pools' || q.name === 'artists') params['search[is_deleted]'] = false;
   if (q.name === 'artists') params['search[is_banned]'] = false;
