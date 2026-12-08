@@ -4,7 +4,7 @@
 
 ## 安装与快速上手
 
-从 GitHub Actions 构建产物或 Release 获取安装包，在 Koishi 实例目录执行 `npm install /路径/koishi-plugin-danbooru-0.1.0.tgz`（发布至 npm 后可在插件市场搜索 `danbooru`）。
+从 GitHub Actions 构建产物或 Release 获取安装包，在 Koishi 实例目录执行 `npm install /路径/koishi-plugin-danbooru-0.1.1.tgz`（发布至 npm 后可在插件市场搜索 `danbooru`）。
 
 在 `koishi.yml` 中启用后即可开箱即用，无需配置 API 密钥或浏览器扩展：
 
@@ -121,6 +121,6 @@ npm pack --dry-run --ignore-scripts         # 预览发布包内文件清单
 
 ## 自动发布
 
-推送到 `main`、发起 PR 或手动运行 **Test and release** 会在 **Node 20 与 Node 22** 上执行测试，并在 Node 22 上把打包及隔离安装验收过的 npm tarball 保存为工作流产物。正式发布时确保 `package.json` 和 `package-lock.json` 版本一致，合并至 `main` 后推送对应标签（如 `v0.1.0`），工作流会自动创建 GitHub Release 并向 npm 发布。
+推送到 `main`、发起 PR 或手动运行 **Test and release** 会在 **Node 20 与 Node 22** 上执行测试，并在 Node 22 上把打包及隔离安装验收过的 npm tarball 保存为工作流产物。正式发布时确保 `package.json` 和 `package-lock.json` 版本一致，合并至 `main` 后推送对应标签（如 `v0.1.1`），工作流会自动创建 GitHub Release 并向 npm 发布。
 
 在 npm 为 `koishi-plugin-danbooru` 配置 Trusted Publisher（GitHub 用户 `Mlnikko`、仓库 `Koishi-Danbooru`、工作流 `release.yml`，环境名留空）。**首次发包前**因包尚未在 npm 注册，可先在本地手动执行一次 `npm publish`（或临时在仓库 Actions secrets 配置 `NPM_TOKEN`），完成首次发布并绑定 OIDC 后即可移除 `NPM_TOKEN`。[npm 可信发布说明](https://docs.npmjs.com/trusted-publishers/)

@@ -1,6 +1,6 @@
 {
   "name": "koishi-plugin-danbooru",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "跨平台 Koishi Danbooru 插画插件，支持随机抽图、图库浏览、服务复用与 QQ 群定时日榜",
   "main": "index.cjs",
   "files": ["index.cjs", "gallery.cjs", "draw.cjs", "browse.cjs", "daily.cjs", "state.cjs"],
@@ -15,6 +15,7 @@
   "publishConfig": { "access": "public", "registry": "https://registry.npmjs.org" },
   "koishi": {
     "description": { "zh": "抽取 Danbooru 插画，浏览作品、画师、标签、图集与榜单，提供 danbooru 服务，支持 QQ 群日榜定时推送。" },
-    "service": { "implements": ["danbooru"] }
+    "service": { "implements": ["danbooru"] },
+    "preview": true
   }
 }
