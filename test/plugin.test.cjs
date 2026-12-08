@@ -58,6 +58,7 @@ test('works across platforms via standard Koishi commands and honors user/group 
       file_url: imageUrl, tag_string_artist: '插画师', pixiv_id: 1234567 });
   });
   await send('outsider', '/danbooru search 初音');
+  await send('outsider', '/danbooru.posts scenery');
   assert.deepEqual(sent, []);
   assert.equal(request.mock.callCount(), 0);
 
@@ -88,8 +89,8 @@ test('default config works out of the box and groupChat: false restricts to dire
   assert.equal(sent.at(-1), 'Danbooru 图号 55');
 });
 
-test('tag search skips excluded tags and draws from selected tags', async t => {
-  const { send, sent } = await setup(t, {});
+test('tag search skips excluded tags, supports both dot and space subcommands, and escapes output only in command layer', async t => {
+  const { app, send, sent } = await setup(t, {});
   const imageUrl = 'https://cdn.donmai.us/original/art.jpg';
   const image = Buffer.alloc(40);
   image.set([0xff, 0xd8, 0xff]);
@@ -100,24 +101,31 @@ test('tag search skips excluded tags and draws from selected tags', async t => {
     if (urls.at(-1).pathname === '/autocomplete.json') {
       assert.equal(urls.at(-1).searchParams.get('limit'), '10');
       return Response.json([
-        { value: 'hatsune_miku' }, { value: 'hatsune_miku_(cosplay)' }, { value: 'hatsune_miku' },
+        { value: 'hatsune_miku' }, { value: 'dungeons_&_dragons' }, { value: 'hatsune_miku' },
         { value: 'furry' }, { value: '<at/>' }, { value: '-snow' },
       ]);
     }
-    return Response.json({ id: 42, rating: 'g', file_url: imageUrl, tag_string: 'hatsune_miku hatsune_miku_(cosplay) snow' });
+    return Response.json({ id: 42, rating: 'g', file_url: imageUrl, tag_string: 'hatsune_miku snow' });
   });
+  // Service returns raw unescaped text.
+  const serviceResult = await app.danbooru.searchTags('dungeons');
+  assert.match(serviceResult, /dungeons_&_dragons/);
+  assert.doesNotMatch(serviceResult, /&amp;/);
+
   await send('alice', '<at id="bot"/> /danbooru SEARCH 初音', false);
-  assert.equal(urls[0].searchParams.get('search[type]'), 'tag');
-  assert.equal(urls[0].searchParams.get('search[query]'), '初音');
+  assert.equal(urls.at(-1).searchParams.get('search[type]'), 'tag');
+  assert.equal(urls.at(-1).searchParams.get('search[query]'), '初音');
   assert.equal(sent.length, 1);
-  const [prompt, first, second] = sent[0].split('\n');
-  assert.ok(prompt);
-  assert.deepEqual(sent[0].split('\n').slice(1), ['/danbooru hatsune_miku', '/danbooru hatsune_miku_(cosplay)']);
-  await send('alice', first);
-  await send('alice', second + ' SNOW');
+  assert.deepEqual(sent[0].split('\n').slice(1), ['/danbooru hatsune_miku', '/danbooru dungeons_&amp;_dragons']);
+
+  await send('alice', '/danbooru.search 初音');
+  assert.equal(sent.length, 2);
+
+  await send('alice', '/danbooru hatsune_miku');
+  await send('alice', '/danbooru hatsune_miku SNOW');
   assert.deepEqual(urls.filter(url => url.pathname === '/posts/random.json').map(url => url.searchParams.get('tags')),
-    ['-rating:e hatsune_miku -male_focus', '-rating:e hatsune_miku_(cosplay) snow']);
-  for (const index of [1, 3]) {
+    ['-rating:e hatsune_miku -male_focus', '-rating:e hatsune_miku snow']);
+  for (const index of [2, 4]) {
     assert.equal(h.parse(sent[index])[0].type, 'img');
     assert.equal(sent[index + 1], 'Danbooru 图号 42');
   }
@@ -141,7 +149,7 @@ test('default draws exclude all five configured subjects and allow scenery and a
     return Response.json({ id, rating: 'g', tag_string, file_url: 'https://cdn.donmai.us/original/' + id + '.jpg' });
   });
   await send('alice', '/danbooru');
-  assert.match(sent.at(-1), /没抽到符合这些标签/);
+  assert.match(sent.at(-1), /暂时不可用/);
   await send('alice', '/danbooru');
   assert.equal(sent.at(-1), 'Danbooru 图号 6');
   await send('alice', '/danbooru');
@@ -266,7 +274,7 @@ test('plugin exposes danbooru Koishi service to consumers and disposes it cleanl
   assert.equal(await api.getPost(99), undefined);
   assert.equal((await api.popular('2026-12-05', 'day', 1)).length, 1);
   assert.equal((await api.readArtwork(post)).id, 42);
-  assert.equal((await api.browse('--post 42')).id, 42);
+  assert.equal((await api.browse('post 42')).id, 42);
   assert.equal(api.formatError(Error('x', { cause: { status: 429 } })), '图库查询过于频繁，请稍后再试。');
 
   await draw.dispose();
@@ -276,37 +284,50 @@ test('plugin exposes danbooru Koishi service to consumers and disposes it cleanl
   assert.deepEqual(sent, []);
 });
 
-test('enableBrowse: false disables browse commands while keeping random draws and draw help', async t => {
-  const { send, sent } = await setup(t, { enableBrowse: false });
+test('enableBrowse: false omits browse subcommands while keeping random draws and draw help', async t => {
+  const { app, send, sent } = await setup(t, { enableBrowse: false });
+  assert.equal(app.$commander.get('danbooru.posts'), undefined);
+  assert.ok(app.$commander.get('danbooru.search'));
   const request = t.mock.method(globalThis, 'fetch', assert.fail);
-  await send('alice', '/danbooru --posts scenery');
-  assert.match(sent[0], /未启用/);
-  await send('alice', '/danbooru --help');
-  assert.match(sent[1], /随机抽图/);
-  assert.doesNotMatch(sent[1], /--posts/);
+  await send('alice', '/danbooru help');
+  assert.match(sent[0], /随机抽图/);
+  assert.doesNotMatch(sent[0], /posts/);
   assert.equal(request.mock.callCount(), 0);
 });
 
-test('gallery browsing escapes text and sends images via Koishi replies', async t => {
-  const { send, sent } = await setup(t, { ratings: ['e'] });
+test('standard Koishi subcommands support both dot and space invocation, paging options, and escape output', async t => {
+  const { app, send, sent } = await setup(t, { ratings: ['e'] });
+  assert.ok(app.$commander.get('danbooru.posts'));
+  assert.ok(app.$commander.get('danbooru.post'));
   const file = 'https://cdn.donmai.us/original/art.jpg';
   const bytes = Buffer.alloc(40);
   bytes.set([0xff, 0xd8, 0xff]);
   const post = { id: 42, file_url: file, rating: 'e', tag_string: 'scenery', tag_string_artist: '<at id="bot"/>' };
+  const pages = [];
   t.mock.method(globalThis, 'fetch', async url => {
     if (url === file) return new Response(bytes);
-    const { pathname } = new URL(url);
-    if (pathname === '/posts/42.json') return Response.json(post);
-    assert.equal(pathname, '/tags.json');
+    const parsed = new URL(url);
+    if (parsed.pathname === '/posts/42.json') return Response.json(post);
+    if (parsed.pathname === '/posts.json') {
+      pages.push({ page: parsed.searchParams.get('page'), tags: parsed.searchParams.get('tags') });
+      return Response.json([post]);
+    }
+    assert.equal(parsed.pathname, '/tags.json');
     return new Response(null, { status: 429 });
   });
-  await send('alice', '/danbooru --info 42');
+  await send('alice', '/danbooru info 42');
   assert.match(sent[0], /&lt;at/);
-  await send('alice', '/danbooru --tags snow');
+  await send('alice', '/danbooru.tags snow');
   assert.match(sent[1], /过于频繁/);
-  await send('alice', '/danbooru --post 42');
+  await send('alice', '/danbooru.post 42');
   assert.equal(h.parse(sent[2])[0].type, 'img');
   assert.match(sent[3], /Danbooru 图号 42/);
+  await send('alice', '/danbooru.posts -p 3 scenery');
+  await send('alice', '/danbooru posts scenery --page 2');
+  assert.deepEqual(pages, [
+    { page: '3', tags: 'rating:e scenery' },
+    { page: '2', tags: 'rating:e scenery' },
+  ]);
 });
 
 test('rating selection filters rankings, direct post access and random draws before download', async t => {
@@ -330,13 +351,13 @@ test('rating selection filters rankings, direct post access and random draws bef
     assert.ok(match, url.pathname);
     return Response.json(posts[Number(match[1]) - 1]);
   });
-  await send('alice', '/danbooru --popular');
-  assert.match(sent.at(-1), /3\. \/danbooru --post 3 · E/);
-  assert.doesNotMatch(sent.at(-1), /--post [12]/);
-  await send('alice', '/danbooru --post 1');
+  await send('alice', '/danbooru popular');
+  assert.match(sent.at(-1), /3\. \/danbooru post 3 · E/);
+  assert.doesNotMatch(sent.at(-1), /post [12]/);
+  await send('alice', '/danbooru post 1');
   assert.match(sent.at(-1), /已被过滤/);
   assert.equal(downloads, 0);
-  await send('alice', '/danbooru --post 3');
+  await send('alice', '/danbooru post 3');
   assert.equal(sent.at(-1), 'Danbooru 图号 3');
   await send('alice', '/danbooru snow');
   assert.equal(sent.at(-1), 'Danbooru 图号 3');
@@ -359,7 +380,7 @@ test('rating selections translate to gallery filters and empty selection pauses 
   const { send, sent } = await setup(t, { ratings: [] });
   await send('alice', '/danbooru');
   assert.match(sent.at(-1), /未启用任何作品分级/);
-  await send('alice', '/danbooru --help');
+  await send('alice', '/danbooru help');
   assert.match(sent.at(-1), /当前作品分级 全部关闭/);
   assert.deepEqual(queries, ['-rating:s -rating:q sky snow', 'sky snow']);
 });

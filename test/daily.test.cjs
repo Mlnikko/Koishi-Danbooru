@@ -11,12 +11,15 @@ function setup(t, settings = {}) {
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   let now = Date.parse('2026-12-07T09:29:59+08:00');
   t.mock.method(Date, 'now', () => now);
-  const posts = [], charts = [], messages = [], uploads = [], warnings = [];
+  const posts = [], charts = [], messages = [], uploads = [], warnings = [], downloads = [];
   const image = Buffer.alloc(40);
   image.set([0xff, 0xd8, 0xff]);
   t.mock.method(globalThis, 'fetch', async input => {
     const url = new URL(input);
-    if (url.hostname === 'cdn.donmai.us') return new Response(image);
+    if (url.hostname === 'cdn.donmai.us') {
+      downloads.push(url.pathname);
+      return new Response(image);
+    }
     assert.equal(url.pathname, '/explore/posts/popular.json');
     assert.equal(url.searchParams.get('scale'), 'day');
     assert.equal(url.searchParams.get('limit'), '10');
@@ -54,24 +57,32 @@ function setup(t, settings = {}) {
   function add(id, extra = {}) {
     posts.push({ id, rating: 'g', tag_string: 'scenery', file_url: 'https://cdn.donmai.us/original/' + id + '.jpg', ...extra });
   }
-  return { load, add, charts, uploads, messages, warnings, bot, group,
+  return { root, load, add, charts, uploads, downloads, messages, warnings, bot, group,
     at: time => { now = Date.parse(time); } };
 }
 
-test('Shanghai schedules use the latest closed New York chart, filter the raw top ten and honor each group limit', async t => {
+test('Shanghai schedules deduplicate charts and image downloads across groups and prune expired day dirs', async t => {
   const s = setup(t, { dailyPush: [
     { groupId: 'first', time: '09:30', count: 2 }, { groupId: 'second', time: '09:30', count: 10 },
     { groupId: 'evening', time: '20:00', count: 1 },
   ] });
+  const staleDir = path.join(s.root, 'data/danbooru/daily/first/2026-11-01');
+  const recentDir = path.join(s.root, 'data/danbooru/daily/first/2026-12-06');
+  fs.mkdirSync(staleDir, { recursive: true });
+  fs.mkdirSync(recentDir, { recursive: true });
   s.add(1, { rating: 'e' }); s.add(2, { tag_string: 'furry' }); s.add(3, { tag_string: 'ai_assisted' });
   s.add(4, { is_pending: true }); s.add(5); s.add(6, { file_url: 'https://other.invalid/image.jpg' });
   s.add(7); s.add(7); s.add(9, { is_banned: true }); s.add(10); s.add(11);
   const app = s.load();
   await app.start();
+  assert.equal(fs.existsSync(staleDir), false, 'stale daily directory older than 14 days should be pruned');
+  assert.equal(fs.existsSync(recentDir), true, 'recent daily directory should be retained');
   assert.deepEqual(s.charts, []);
   s.at('2026-12-07T09:30:00+08:00');
   await Promise.all([app.tick(), app.tick()]);
   assert.deepEqual(s.charts, ['2026-12-05']);
+  assert.deepEqual(s.downloads.sort(), ['/original/10.jpg', '/original/5.jpg', '/original/7.jpg'],
+    'shared artwork images across groups in the same tick must only download once');
   function ranks(group) {
     return s.messages.filter(([id]) => id === group).map(([, content]) => Number(content.match(/第 (\d+) 名/)[1]));
   }
@@ -109,7 +120,7 @@ test('lost QQ receipts consume one slot and a restart resumes the remainder with
   assert.deepEqual(s.charts, ['2026-06-06', '2026-06-06']);
 });
 
-test('confirmed QQ rejection can be retried, and disposing during upload prevents a late message', async t => {
+test('confirmed QQ rejection backs off exponentially, can be retried, and dispose prevents late message', async t => {
   const s = setup(t, { dailyPush: [{ groupId: 'group', time: '09:30', count: 1 }] });
   s.add(1);
   s.at('2026-12-07T09:30:00+08:00');
@@ -118,10 +129,20 @@ test('confirmed QQ rejection can be retried, and disposing during upload prevent
   const app = s.load();
   await app.start();
   assert.match(s.warnings[0], /400001/);
-  s.bot.internal.sendMessage = send;
+  // Still inside initial 5m backoff.
   await app.tick();
   assert.equal(s.uploads.length, 1);
+  // After 5m, second rejection triggers 15m backoff.
   s.at('2026-12-07T09:36:00+08:00');
+  await app.tick();
+  assert.equal(s.uploads.length, 2);
+  // At +6m (09:42) still backed off (needs +15m until 09:51).
+  s.bot.internal.sendMessage = send;
+  s.at('2026-12-07T09:42:00+08:00');
+  await app.tick();
+  assert.equal(s.messages.length, 0);
+  // After 15m backoff expires, delivery succeeds.
+  s.at('2026-12-07T09:52:00+08:00');
   await app.tick();
   assert.equal(s.messages.length, 1);
   s.at('2026-12-08T09:30:00+08:00');
@@ -218,7 +239,7 @@ test('bot coming online wakes deferred delivery immediately and large images use
   assert.equal(s.messages.length, 1);
 });
 
-test('shrinking count below already consumed slots writes the done marker', async t => {
+test('shrinking count below already consumed slots writes the done marker without extra fetch', async t => {
   const s = setup(t, { dailyPush: [{ groupId: 'group-openid', time: '09:30', count: 2 }] });
   s.add(1); s.add(2);
   s.at('2026-12-07T09:30:00+08:00');

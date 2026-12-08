@@ -1,6 +1,7 @@
 'use strict';
 const {
-  defaultRatings, brief, getJson, allowedArtwork, readArtwork, originalCredit, lastClosedChart, fetchPopular,
+  defaultRatings, brief, ratingTerms, getJson, allowedArtwork, readArtwork,
+  originalCredit, lastClosedChart, fetchPopular,
 } = require('./gallery.cjs');
 
 const pageSize = 8;
@@ -28,13 +29,13 @@ function list(title, records, q, format, hasMore) {
   const items = records.slice(0, pageSize).map((row, index) => row && format(row, index)).filter(Boolean);
   const lines = [title + ' · 第 ' + q.page + ' 页', ...(items.length ? items : ['本页没有符合条件的结果。'])];
   if ((hasMore ?? records.length >= pageSize) && q.page < 1000) {
-    lines.push('继续浏览 /danbooru --' + q.name + (q.arg ? ' ' + q.arg : '') + ' --page ' + (q.page + 1));
+    lines.push('继续浏览 /danbooru ' + q.name + (q.arg ? ' ' + q.arg : '') + ' --page ' + (q.page + 1));
   }
   return lines.join('\n');
 }
 
-function search(q, resource, params, only) {
-  return getJson('/' + resource + '.json', { ...params, only, page: q.page, limit: pageSize }, q.deadline);
+function search(q, resource, params, only, cacheable = true) {
+  return getJson('/' + resource + '.json', { ...params, only, page: q.page, limit: pageSize }, q.deadline, false, cacheable ? q.cache : undefined);
 }
 
 function browsable(post, q) {
@@ -44,21 +45,26 @@ function browsable(post, q) {
 
 function postList(title, posts, q, hasMore) {
   return list(title, posts, q, (post, index) => browsable(post, q) && line(
-    (q.page - 1) * pageSize + index + 1 + '. /danbooru --post ' + post.id,
+    (q.page - 1) * pageSize + index + 1 + '. /danbooru post ' + post.id,
     post.rating.toUpperCase(), brief(post.tag_string_artist, 45), Number.isFinite(post.score) && post.score + ' 分',
   ), hasMore);
 }
 
 const postFields = 'id,rating,tag_string,is_deleted,is_pending,is_banned,tag_string_artist,score,file_url,large_file_url';
 
-async function findPosts(q, tags = q.arg, title = '作品列表') {
+async function findPosts(q, tags = q.arg, title = '作品列表', applyRatingFilter = true) {
   if (!q.allowedRatings.length) return ratingsPaused;
-  const posts = await search(q, 'posts', { tags }, postFields);
+  let queryTags = tags;
+  if (applyRatingFilter && !/(?:^|\s)-?rating:/i.test(queryTags)) {
+    const ratings = ratingTerms(q.allowedRatings);
+    if (ratings.length) queryTags = [...ratings, queryTags].filter(Boolean).join(' ');
+  }
+  const posts = await search(q, 'posts', { tags: queryTags }, postFields, false);
   return postList(title, posts, q);
 }
 
 async function countPosts(q) {
-  const result = await getJson('/counts/posts.json', { tags: q.arg }, q.deadline);
+  const result = await getJson('/counts/posts.json', { tags: q.arg }, q.deadline, false, q.cache);
   const count = result?.counts?.posts;
   if (!Number.isSafeInteger(count) || count < 0) throw Error('图库未返回作品数量');
   return '图库匹配约 ' + count + ' 张（站点计数，含本插件过滤的作品）。';
@@ -78,8 +84,8 @@ function postInfo(post) {
     post.tag_string_copyright && '作品 ' + brief(post.tag_string_copyright),
     '标签 ' + brief(post.tag_string, 450),
     line(originalCredit(post), brief(post.source, 350)),
-    post.parent_id && '父图 /danbooru --info ' + post.parent_id,
-    post.has_visible_children && '子图 /danbooru --posts parent:' + post.id,
+    post.parent_id && '父图 /danbooru info ' + post.parent_id,
+    post.has_visible_children && '子图 /danbooru posts parent:' + post.id,
   ].filter(Boolean).join('\n');
 }
 
@@ -88,9 +94,9 @@ async function aboutPost(q) {
   const post = await getPost(q, q.arg);
   if (!post) return noPost;
   if (q.name === 'post') return await readArtwork(post, q.excluded, q.deadline, q.allowedRatings)
-    || '这张作品没有可发送的 JPEG 或 PNG。可用 /danbooru --info ' + post.id + ' 看资料。';
+    || '这张作品没有可发送的 JPEG 或 PNG。可用 /danbooru info ' + post.id + ' 看资料。';
   if (q.name === 'info') return postInfo(post);
-  const record = await getJson('/posts/' + post.id + '/artist_commentary.json', {}, q.deadline, true);
+  const record = await getJson('/posts/' + post.id + '/artist_commentary.json', {}, q.deadline, true, q.cache);
   if (!record) return '这张作品没有画师自述。';
   return [brief(record.original_title), brief(record.original_description, 600),
     brief(record.translated_title), brief(record.translated_description, 600)].filter(Boolean).join('\n') || '这张作品没有画师自述。';
@@ -107,13 +113,13 @@ async function explore(q) {
   date ||= lastClosedChart(Date.now());
   if (q.name === 'popular') {
     if (!q.allowedRatings.length) return ratingsPaused;
-    const posts = await fetchPopular(date, scale, pageSize, q.page, q.deadline);
+    const posts = await fetchPopular(date, scale, pageSize, q.page, q.deadline, q.cache);
     return postList(date + ' 评分' + scales[scale], posts, q);
   }
   if (q.name === 'viewed' && !q.allowedRatings.length) return ratingsPaused;
   const route = q.name === 'viewed' ? 'viewed' : 'searches';
   const params = q.name === 'viewed' ? { date, only: postFields } : { date };
-  const rows = await getJson('/explore/posts/' + route + '.json', params, q.deadline);
+  const rows = await getJson('/explore/posts/' + route + '.json', params, q.deadline, false, q.cache);
   if (!Array.isArray(rows)) throw Error('图库未返回榜单');
   // These endpoints return the entire ranking and ignore page and limit.
   const page = rows.slice((q.page - 1) * pageSize, q.page * pageSize);
@@ -123,20 +129,20 @@ async function explore(q) {
 }
 
 async function related(q) {
-  const result = await getJson('/related_tag.json', { query: q.arg, limit: pageSize }, q.deadline);
+  const result = await getJson('/related_tag.json', { query: q.arg, limit: pageSize }, q.deadline, false, q.cache);
   if (!Array.isArray(result?.related_tags)) throw Error('图库未返回关联标签');
   const query = q.arg.toLowerCase();
   const tags = result.related_tags.map(row => row?.tag?.name).filter(name => name && name.toLowerCase() !== query);
-  return tags.length ? ['关联标签', ...tags.map(name => '/danbooru --posts ' + brief(name, 170))].join('\n') : '没有找到关联标签。';
+  return tags.length ? ['关联标签', ...tags.map(name => '/danbooru posts ' + brief(name, 170))].join('\n') : '没有找到关联标签。';
 }
 
 const directories = {
   tags: ['tags', '标签', 'name_matches', 'id,name,category,post_count,is_deprecated',
     row => line('#' + row.id, brief(row.name), categories[row.category], Number.isFinite(row.post_count) && row.post_count + ' 张', row.is_deprecated ? '已弃用' : '')],
   artists: ['artists', '画师', 'any_name_or_url_matches', 'id,name,other_names,is_banned,is_deleted',
-    row => !row.is_banned && !row.is_deleted && line('/danbooru --artist ' + row.id, brief(row.name), brief(row.other_names?.join('、'), 65))],
+    row => !row.is_banned && !row.is_deleted && line('/danbooru artist ' + row.id, brief(row.name), brief(row.other_names?.join('、'), 65))],
   pools: ['pools', '图集', 'name_contains', 'id,name,category,post_count,is_deleted',
-    row => !row.is_deleted && line('/danbooru --pool ' + row.id, brief(row.name), Number.isFinite(row.post_count) && row.post_count + ' 张')],
+    row => !row.is_deleted && line('/danbooru pool ' + row.id, brief(row.name), Number.isFinite(row.post_count) && row.post_count + ' 张')],
 };
 
 async function directory(q) {
@@ -151,7 +157,7 @@ async function directory(q) {
 async function wiki(q) {
   let page;
   if (isId(q.arg)) {
-    page = await getJson('/wiki_pages/' + q.arg + '.json', {}, q.deadline, true);
+    page = await getJson('/wiki_pages/' + q.arg + '.json', {}, q.deadline, true, q.cache);
   } else {
     const pages = await search(q, 'wiki_pages', { 'search[title_normalize]': q.arg }, 'id,title,body,is_deleted');
     if (!Array.isArray(pages)) throw Error('图库未返回 Wiki 列表');
@@ -163,23 +169,23 @@ async function wiki(q) {
 }
 
 async function artist(q) {
-  const row = await getJson('/artists/' + q.arg + '.json', {}, q.deadline, true);
+  const row = await getJson('/artists/' + q.arg + '.json', {}, q.deadline, true, q.cache);
   if (!row || row.is_deleted || row.is_banned) return '没有找到这位公开画师。';
   const urls = await search(q, 'artist_urls', { 'search[artist_id]': row.id, 'search[is_active]': true }, 'url');
-  return [line(brief(row.name), brief(row.other_names?.join('、'))), '/danbooru --posts ' + row.name,
+  return [line(brief(row.name), brief(row.other_names?.join('、'))), '/danbooru posts ' + row.name,
     list('画师主页', urls, q, entry => brief(entry.url, 160))].join('\n');
 }
 
 async function pool(q) {
   if (!q.allowedRatings.length) return ratingsPaused;
-  const record = await getJson('/pools/' + q.arg + '.json', { only: 'id,name,is_deleted' }, q.deadline, true);
+  const record = await getJson('/pools/' + q.arg + '.json', { only: 'id,name,is_deleted' }, q.deadline, true, q.cache);
   if (!record || record.is_deleted) return '没有找到这个公开图集。';
-  return findPosts(q, 'ordpool:' + q.arg, brief(record.name));
+  return findPosts(q, 'ordpool:' + q.arg, brief(record.name), false);
 }
 
-const commands = new Map();
+const browseCommands = new Map();
 function command(name, usage, description, paged, run, validate) {
-  commands.set(name, { usage, description, paged, run, validate });
+  browseCommands.set(name, { name, usage, description, paged, run, validate });
 }
 command('posts', '[搜索式]', '列出作品', true, q => findPosts(q));
 command('count', '[搜索式]', '查询站点作品数', false, countPosts);
@@ -197,30 +203,57 @@ command('pools', '[关键词]', '搜图集', true, directory);
 command('pool', '编号', '按图集顺序浏览', true, pool, isId);
 command('wiki', '标题或编号', 'Wiki 正文', false, wiki);
 
-async function browse(input, excluded, allowedRatings = defaultRatings) {
-  const [flag, ...args] = input.split(/\s+/);
-  const name = flag.slice(2).toLowerCase();
-  if (name === 'help') return [
-    'Danbooru 图库命令（也支持 /anime）',
-    '当前作品分级 ' + (allowedRatings.join('、').toUpperCase() || '全部关闭'),
-    '/danbooru [标签] 随机抽图；/danbooru search 关键词 查标签',
-    ...Array.from(commands, ([key, c]) => '--' + key + (c.usage ? ' ' + c.usage : '') + '  ' + c.description),
-    '在 /danbooru 后加上面的选项。翻页示例 /danbooru --posts scenery --page 2',
-  ].join('\n');
-  const spec = commands.get(name);
-  if (!spec) return '未知图库命令。用 /danbooru --help 查看全部功能，或用 /danbooru search 初音 查标签。';
-  const usage = '用法 /danbooru --' + name + (spec.usage ? ' ' + spec.usage : '') + (spec.paged ? ' [--page 页码]' : '');
-  let page = 1;
-  const pageIndex = args.findIndex(item => item.toLowerCase() === '--page');
+function parseBrowseArgs(rawArgs, spec, explicitPage) {
+  const args = rawArgs ? rawArgs.trim().split(/\s+/).filter(Boolean) : [];
+  let page = explicitPage ?? 1;
+  const pageIndex = args.findIndex(item => /^(--page|-p)$/i.test(item));
   if (pageIndex !== -1) {
-    if (!spec.paged || pageIndex !== args.length - 2 || !isId(args.at(-1)) || Number(args.at(-1)) > 1000) return usage;
+    if (!spec.paged || pageIndex !== args.length - 2 || !isId(args.at(-1)) || Number(args.at(-1)) > 1000) {
+      return { invalid: true };
+    }
     page = Number(args.pop());
     args.pop();
   }
+  if (!Number.isSafeInteger(page) || page < 1 || page > 1000) return { invalid: true };
+  if (!spec.paged && page !== 1) return { invalid: true };
   const arg = args.join(' ');
-  if (arg.length > 500 || (!spec.usage && arg) || (!arg && spec.usage && !spec.usage.startsWith('['))) return usage;
-  if (spec.validate && !spec.validate(arg)) return usage;
-  return spec.run({ name, arg, page, usage, excluded, allowedRatings, deadline: performance.now() + 15000 });
+  if (arg.length > 500 || (!spec.usage && arg) || (!arg && spec.usage && !spec.usage.startsWith('['))) {
+    return { invalid: true };
+  }
+  if (spec.validate && !spec.validate(arg)) return { invalid: true };
+  return { arg, page, invalid: false };
 }
 
-module.exports = { browse };
+function browseHelp(allowedRatings = defaultRatings) {
+  return [
+    'Danbooru 图库命令（也支持 /anime 与 danbooru.<子命令>）',
+    '当前作品分级 ' + (allowedRatings.join('、').toUpperCase() || '全部关闭'),
+    '/danbooru [标签] 随机抽图；/danbooru search 关键词 查标签',
+    ...Array.from(browseCommands.values(), c => c.name + (c.usage ? ' ' + c.usage : '') + '  ' + c.description),
+    '在 /danbooru 后加上面的子命令。翻页示例 /danbooru posts scenery --page 2',
+  ].join('\n');
+}
+
+async function runBrowseCommand(name, rawArgs, excluded, allowedRatings = defaultRatings, { page: explicitPage, cache } = {}) {
+  const key = String(name || '').trim().toLowerCase();
+  if (key === 'help') return browseHelp(allowedRatings);
+  const spec = browseCommands.get(key);
+  if (!spec) return '未知图库子命令。用 /danbooru help 查看全部功能，或用 /danbooru search 初音 查标签。';
+  const usage = '用法 /danbooru ' + key + (spec.usage ? ' ' + spec.usage : '') + (spec.paged ? ' [--page 页码]' : '');
+  const parsed = parseBrowseArgs(rawArgs, spec, explicitPage);
+  if (parsed.invalid) return usage;
+  return spec.run({
+    name: key, arg: parsed.arg, page: parsed.page, usage, excluded, allowedRatings,
+    deadline: performance.now() + 15_000, cache,
+  });
+}
+
+async function browse(input, excluded, allowedRatings = defaultRatings, options = {}) {
+  const trimmed = String(input || '').trim();
+  const space = trimmed.search(/\s/);
+  const name = space === -1 ? trimmed : trimmed.slice(0, space);
+  const rest = space === -1 ? '' : trimmed.slice(space + 1);
+  return runBrowseCommand(name, rest, excluded, allowedRatings, options);
+}
+
+module.exports = { browse, runBrowseCommand, browseCommands, browseHelp };

@@ -6,12 +6,16 @@ const { fetchPopular, readArtwork, lastClosedChart } = require('./gallery.cjs');
 const { writeAtomic } = require('./state.cjs');
 
 const beijingDay = timestamp => new Date(timestamp + 8 * 3600000).toISOString().slice(0, 10);
+const dayPattern = /^\d{4}-\d{2}-\d{2}$/;
+const defaultRetentionDays = 14;
+const baseRetryMs = 5 * 60_000;
+const maxRejectRetryMs = 2 * 60 * 60_000;
 
 async function withTimeout(promise) {
   let timer;
   try {
     return await Promise.race([promise, new Promise((_, reject) => {
-      timer = setTimeout(() => reject(Error('QQ 请求超时')), 60000);
+      timer = setTimeout(() => reject(Error('QQ 请求超时')), 60_000);
     })]);
   } finally { clearTimeout(timer); }
 }
@@ -26,11 +30,11 @@ function groupSession(ctx, row) {
   return sessions[0];
 }
 
-async function upload(session, image, id) {
+async function uploadQQ(session, image, id) {
   const { bot, channelId } = session;
   const name = 'danbooru-' + id + (image.mime === 'image/png' ? '.png' : '.jpg');
   let file;
-  if (image.bytes.length > (bot.config?.uploadThreshold ?? 3000000)) {
+  if (image.bytes.length > (bot.config?.uploadThreshold ?? 3_000_000)) {
     const encoder = new bot.constructor.MessageEncoder(bot, channelId, undefined, { session });
     encoder.session = session;
     file = await withTimeout(encoder.chunkedUpload(1, name, image.bytes, false));
@@ -43,40 +47,79 @@ async function upload(session, image, id) {
   return { file_info: file.file_info };
 }
 
-function startDailyPush(ctx, rows, root, excludedTags, logger, allowedRatings) {
-  const active = new Set(), finished = new Map(), retryAt = new Map();
-  let closed = false, ready = false;
+// Pluggable delivery transport so non-QQ platforms can be added cleanly later.
+const qqDeliverer = {
+  resolveTarget: groupSession,
+  upload: uploadQQ,
+  async send(session, groupId, content, media, rank) {
+    try {
+      const result = await withTimeout(session.bot.internal.sendMessage(groupId, { msg_type: 7, content, media }));
+      if (!result?.id || result.audit_id || result.code) throw Object.assign(Error('QQ 未确认群消息'), { qqCode: result?.code });
+    } catch (err) {
+      const code = Number(err.qqCode || err.response?.data?.code);
+      const status = err.response?.status;
+      if (code > 0 && code !== 304023 && (!status || (status >= 400 && status < 500 && status !== 408))) {
+        throw Object.assign(Error(`QQ 拒绝发送第 ${rank} 名（错误码 ${code}），请检查目标群的主动消息权限`), { rejected: true });
+      }
+      throw Error(`第 ${rank} 名未确认送达，已保留该投放名额以免重复推送`);
+    }
+  },
+};
+
+function pruneOldDailyDirs(root, groupId, today, retentionDays = defaultRetentionDays) {
+  if (!(retentionDays > 0)) return;
+  const cutoff = beijingDay(Date.parse(today + 'T00:00:00+08:00') - retentionDays * 86_400_000);
+  const groupDir = path.join(root, 'daily', groupId);
+  let entries;
+  try { entries = fs.readdirSync(groupDir, { withFileTypes: true }); }
+  catch { return; }
+  for (const entry of entries) {
+    if (!entry.isDirectory() || !dayPattern.test(entry.name) || entry.name >= cutoff || entry.name === today) continue;
+    try { fs.rmSync(path.join(groupDir, entry.name), { recursive: true, force: true }); } catch {}
+  }
+}
+
+function startDailyPush(ctx, rows, root, excludedTags, logger, allowedRatings, options = {}) {
+  const { deliverer = qqDeliverer, retentionDays = defaultRetentionDays } = options;
+  const active = new Set(), finished = new Map(), retryAt = new Map(), rejectStreak = new Map();
+  let closed = false, ready = false, lastPrunedDay = '';
   if (new Set(rows.map(row => row.groupId)).size !== rows.length) throw Error('每个 QQ 群只能配置一条日榜投放计划');
 
-  async function deliver(row, day, chart, loadPosts) {
+  async function deliver(row, day, chart, loadPosts, loadImage) {
     const dir = path.join(root, 'daily', row.groupId, day);
     const done = path.join(dir, 'done');
     if (fs.existsSync(done)) return true;
-    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     // A slot is reserved before submitting a message, including across restarts.
     const used = new Set();
-    const slots = fs.readdirSync(dir).filter(name => /^(?:[1-9]|10)\.json$/.test(name));
-    for (const slot of slots) used.add(JSON.parse(fs.readFileSync(path.join(dir, slot), 'utf8')));
+    const slots = fs.existsSync(dir)
+      ? fs.readdirSync(dir).filter(name => /^(?:[1-9]|10)\.json$/.test(name))
+      : [];
+    for (const slot of slots) {
+      try { used.add(JSON.parse(fs.readFileSync(path.join(dir, slot), 'utf8'))); }
+      catch { throw Error(`日榜投放记录文件损坏：${slot}`); }
+    }
     if (slots.length >= row.count) {
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
       writeAtomic(done, String(slots.length));
       return true;
     }
-    const session = groupSession(ctx, row);
+    const target = deliverer.resolveTarget(ctx, row);
     const posts = await loadPosts(chart);
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     let count = slots.length, nextSlot = 1, imageError;
     const current = () => !closed && beijingDay(Date.now()) === day;
     for (const [index, post] of posts.entries()) {
       if (!current()) return false;
       if (used.has(post?.id)) continue;
       let image;
-      try { image = await readArtwork(post, excludedTags, undefined, allowedRatings); }
+      try { image = await loadImage(post); }
       catch (err) {
         // An inaccessible CDN file must not prevent lower-ranked works from being delivered.
         if (err.cause?.status !== 403) imageError = err;
         continue;
       }
       if (!image || !current()) continue;
-      const media = await upload(session, image, post.id);
+      const media = await deliverer.upload(target, image, post.id);
       if (!current()) return false;
       while (slots.includes(nextSlot + '.json')) nextSlot++;
       const slot = path.join(dir, nextSlot + '.json');
@@ -85,16 +128,12 @@ function startDailyPush(ctx, rows, root, excludedTags, logger, allowedRatings) {
       catch (err) { if (err.code === 'EEXIST') return false; throw err; }
       const content = `Danbooru ${chart} 日榜第 ${index + 1} 名 · ${image.caption}`;
       try {
-        const result = await withTimeout(session.bot.internal.sendMessage(row.groupId, { msg_type: 7, content, media }));
-        if (!result?.id || result.audit_id || result.code) throw Object.assign(Error('QQ 未确认群消息'), { qqCode: result?.code });
+        await deliverer.send(target, row.groupId, content, media, index + 1);
       } catch (err) {
-        const code = Number(err.qqCode || err.response?.data?.code);
-        const status = err.response?.status;
-        if (code > 0 && code !== 304023 && (!status || (status >= 400 && status < 500 && status !== 408))) {
-          fs.unlinkSync(slot);
-          throw Error(`QQ 拒绝发送第 ${index + 1} 名（错误码 ${code}），请检查目标群的主动消息权限`);
+        if (err.rejected) {
+          try { fs.unlinkSync(slot); } catch {}
         }
-        throw Error(`第 ${index + 1} 名未确认送达，已保留该投放名额以免重复推送`);
+        throw err;
       }
       used.add(post.id);
       if (++count >= row.count) break;
@@ -108,10 +147,25 @@ function startDailyPush(ctx, rows, root, excludedTags, logger, allowedRatings) {
 
   async function tick() {
     const now = Date.now(), day = beijingDay(now);
+    if (day !== lastPrunedDay) {
+      lastPrunedDay = day;
+      for (const row of rows) {
+        rejectStreak.delete(row.groupId);
+        pruneOldDailyDirs(root, row.groupId, day, retentionDays);
+      }
+    }
     const charts = new Map();
+    const images = new Map();
     const loadPosts = date => {
       if (!charts.has(date)) charts.set(date, fetchPopular(date, 'day', 10));
       return charts.get(date);
+    };
+    // Deduplicate identical top-10 artwork downloads across groups within one tick.
+    const loadImage = post => {
+      const key = post?.id;
+      if (!Number.isSafeInteger(key)) return readArtwork(post, excludedTags, undefined, allowedRatings);
+      if (!images.has(key)) images.set(key, readArtwork(post, excludedTags, undefined, allowedRatings));
+      return images.get(key);
     };
     await Promise.all(rows.map(async row => {
       const group = row.groupId;
@@ -119,9 +173,18 @@ function startDailyPush(ctx, rows, root, excludedTags, logger, allowedRatings) {
       if (closed || now < scheduledAt || active.has(group) || finished.get(group) === day || now < retryAt.get(group)) return;
       active.add(group);
       try {
-        if (await deliver(row, day, lastClosedChart(scheduledAt), loadPosts)) finished.set(group, day);
+        if (await deliver(row, day, lastClosedChart(scheduledAt), loadPosts, loadImage)) {
+          finished.set(group, day);
+          rejectStreak.delete(group);
+        }
       } catch (err) {
-        retryAt.set(group, Date.now() + 5 * 60000);
+        let backoff = baseRetryMs;
+        if (err.rejected) {
+          const streak = (rejectStreak.get(group) || 0) + 1;
+          rejectStreak.set(group, streak);
+          backoff = Math.min(maxRejectRetryMs, baseRetryMs * (3 ** (streak - 1)));
+        }
+        retryAt.set(group, Date.now() + backoff);
         logger.warn(`群 ${group} 日榜投放：${err.message}`);
       } finally { active.delete(group); }
     }));
@@ -131,13 +194,16 @@ function startDailyPush(ctx, rows, root, excludedTags, logger, allowedRatings) {
     if (closed || bot?.platform !== 'qq' || bot.status !== Universal.Status.ONLINE) return;
     for (const row of rows) {
       const targetBot = row.botId?.trim();
-      if (!targetBot || targetBot === bot.selfId) retryAt.delete(row.groupId);
+      if (!targetBot || targetBot === bot.selfId) {
+        retryAt.delete(row.groupId);
+        rejectStreak.delete(row.groupId);
+      }
     }
     if (ready) return tick();
   });
   // On hot load Koishi installs the scope filter after the ready hook returns.
   ctx.on('ready', () => { ready = true; ctx.setTimeout(tick, 0); });
-  ctx.setInterval(tick, 30000);
+  ctx.setInterval(tick, 30_000);
 }
 
-module.exports = { startDailyPush };
+module.exports = { startDailyPush, qqDeliverer };
