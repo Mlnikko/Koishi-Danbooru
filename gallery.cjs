@@ -14,8 +14,13 @@ const userAgent = 'Koishi-Danbooru (https://github.com/Mlnikko/Koishi-Danbooru)'
 const mediaUrl = /^https:\/\/cdn\.donmai\.us\/(?:original|sample)\/[\w/-]+\.(?:jpe?g|png)$/i;
 const maxImageBytes = 5_000_000;
 const pngHeader = Buffer.from('89504e470d0a1a0a', 'hex');
+const aiTagPattern = /(?:^|\s)ai[-_](?:generated|assisted)(?:\s|$)/i;
+const aiTags = new Set(['ai_generated', 'ai-generated', 'ai_assisted', 'ai-assisted']);
+const missingEntry = Symbol('missing');
+const inflightCaches = new WeakMap();
 const retryableStatus = new Set([408, 500, 502, 503, 504]);
 const defaultJsonTimeoutMs = 5_000;
+const defaultQueryTimeoutMs = 15_000;
 const defaultImageTimeoutMs = 15_000;
 const defaultCacheTtlMs = 60_000;
 const maxCacheEntries = 128;
@@ -24,6 +29,14 @@ function brief(value, limit = 120) {
   if (typeof value !== 'string') return '';
   const text = value.replace(/[\s\p{Cc}]+/gu, ' ').trim();
   return text.length > limit ? text.slice(0, limit - 1) + '…' : text;
+}
+
+function splitHead(input) {
+  const trimmed = typeof input === 'string' ? input.trim() : '';
+  const space = trimmed.search(/\s/);
+  return space === -1
+    ? [trimmed.toLowerCase(), '']
+    : [trimmed.slice(0, space).toLowerCase(), trimmed.slice(space + 1).trimStart()];
 }
 
 function ratingTerms(allowedRatings = defaultRatings) {
@@ -54,7 +67,7 @@ function originalCredit(art) {
 
 function createTtlCache({ ttlMs = defaultCacheTtlMs, maxEntries = maxCacheEntries } = {}) {
   const entries = new Map();
-  return {
+  const cache = {
     get(key) {
       const hit = entries.get(key);
       if (!hit) return undefined;
@@ -68,15 +81,24 @@ function createTtlCache({ ttlMs = defaultCacheTtlMs, maxEntries = maxCacheEntrie
     },
     set(key, value, customTtlMs = ttlMs) {
       if (!(customTtlMs > 0)) return value;
+      const now = Date.now();
       if (entries.has(key)) entries.delete(key);
-      else if (entries.size >= maxEntries) entries.delete(entries.keys().next().value);
-      entries.set(key, { value, expires: Date.now() + customTtlMs });
+      else if (entries.size >= maxEntries) {
+        for (const [entryKey, entry] of entries) {
+          if (entry.expires <= now) entries.delete(entryKey);
+        }
+        if (entries.size >= maxEntries) entries.delete(entries.keys().next().value);
+      }
+      entries.set(key, { value, expires: now + customTtlMs });
       return value;
     },
     clear() {
       entries.clear();
+      inflightCaches.set(cache, new Map());
     },
   };
+  inflightCaches.set(cache, new Map());
+  return cache;
 }
 
 async function request(url, deadline, read, accept, { allowMissing = false, attemptTimeoutMs = defaultJsonTimeoutMs } = {}) {
@@ -108,6 +130,12 @@ async function request(url, deadline, read, accept, { allowMissing = false, atte
   }
 }
 
+function detectImageMime(bytes) {
+  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return 'image/jpeg';
+  for (let i = 0; i < pngHeader.length; i++) if (bytes[i] !== pngHeader[i]) return;
+  return 'image/png';
+}
+
 async function readImage(response) {
   if (Number(response.headers.get('content-length')) > maxImageBytes) {
     await response.body?.cancel();
@@ -116,46 +144,76 @@ async function readImage(response) {
   if (!response.body) return;
   const chunks = [];
   let size = 0;
+  let mime;
   for await (const chunk of response.body) {
     size += chunk.length;
-    if (size > maxImageBytes) {
-      await response.body?.cancel();
-      return;
-    }
+    if (size > maxImageBytes) return;
     chunks.push(chunk);
+    if (mime === undefined && size >= 8) {
+      mime = detectImageMime(chunks.length === 1 ? chunk : Buffer.concat(chunks, size));
+      if (!mime) return;
+    }
   }
-  if (size < 32) return;
-  const bytes = Buffer.concat(chunks, size);
-  if (bytes.subarray(0, 8).equals(pngHeader)) return { bytes, mime: 'image/png' };
-  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return { bytes, mime: 'image/jpeg' };
+  if (size < 32 || !mime) return;
+  return { bytes: Buffer.concat(chunks, size), mime };
 }
 
-function getJson(pathname, params = {}, deadline = performance.now() + 15_000, allowMissing = false, cache) {
+async function waitForJson(pending, deadline) {
+  const timeLeft = Math.ceil(deadline - performance.now());
+  let timer;
+  try {
+    return await Promise.race([pending, new Promise((_, reject) => {
+      timer = setTimeout(() => reject(Error('danbooru.donmai.us 请求超时')), timeLeft);
+    })]);
+  } finally { clearTimeout(timer); }
+}
+
+function getJson(pathname, params, options, legacyAllowMissing = false, legacyCache) {
+  const defaultDeadline = performance.now() + defaultQueryTimeoutMs;
+  const { deadline = defaultDeadline, allowMissing = false, cache } = options && typeof options === 'object'
+    ? options : { deadline: options, allowMissing: legacyAllowMissing, cache: legacyCache };
   const query = new URLSearchParams(params).toString();
   const url = gallery + pathname + (query ? '?' + query : '');
-  if (cache) {
-    const cached = cache.get(url);
-    if (cached !== undefined) return Promise.resolve(cached);
+  const key = allowMissing ? 'optional ' + url : url;
+  const inflight = cache && inflightCaches.get(cache);
+  const cached = cache?.get(key);
+  if (cached !== undefined) return Promise.resolve(cached === missingEntry ? undefined : cached);
+  if (deadline <= performance.now()) return Promise.reject(Error('danbooru.donmai.us 请求超时'));
+
+  let active = inflight?.get(key);
+  if (!active) {
+    // A shared request can serve callers at different stages of their command deadline.
+    const requestDeadline = inflight ? Math.max(defaultDeadline, deadline) : deadline;
+    const pending = request(url, requestDeadline, response => response.json(), 'application/json', { allowMissing })
+      .then(value => {
+        if (cache && inflight === inflightCaches.get(cache)) cache.set(key, value === undefined ? missingEntry : value);
+        return value;
+      });
+    if (!inflight) return pending;
+    active = { deadline: requestDeadline, pending: pending.finally(() => inflight.delete(key)) };
+    inflight.set(key, active);
   }
-  const pending = request(url, deadline, response => response.json(), 'application/json', {
-    allowMissing,
-    attemptTimeoutMs: defaultJsonTimeoutMs,
-  });
-  return cache ? pending.then(value => (value === undefined ? value : cache.set(url, value))) : pending;
+  return deadline >= active.deadline ? active.pending : waitForJson(active.pending, deadline);
 }
 
 function allowedArtwork(art, excludedTags, allowedRatings = defaultRatings) {
   if (!allowedRatings.includes(art?.rating) || !Number.isSafeInteger(art.id)
-    || art.id <= 0 || art.is_deleted || art.is_banned || art.is_pending
-    || /(?:^|\s)ai[-_](?:generated|assisted)(?:\s|$)/i.test(art.tag_string || '')) return false;
-  if (excludedTags.size && (typeof art.tag_string !== 'string' || !art.tag_string.trim()
-    || art.tag_string.toLowerCase().split(/\s+/).some(tag => excludedTags.has(tag)))) return false;
-  return true;
+    || art.id <= 0 || art.is_deleted || art.is_banned || art.is_pending) return false;
+  if (!excludedTags?.size) return !aiTagPattern.test(art.tag_string || '');
+  if (typeof art.tag_string !== 'string' || !art.tag_string.trim()) return false;
+  return !art.tag_string.toLowerCase().split(/\s+/).some(tag => aiTags.has(tag) || excludedTags.has(tag));
 }
 
-async function readArtwork(art, excludedTags, deadline = performance.now() + 15_000, allowedRatings = defaultRatings) {
+async function readArtwork(art, excludedTags, options = {}, legacyRatings = defaultRatings) {
+  const {
+    deadline = typeof options === 'number' ? options : performance.now() + 15_000,
+    allowedRatings = legacyRatings,
+  } = typeof options === 'object' && options !== null ? options : {};
   if (!allowedArtwork(art, excludedTags, allowedRatings)) return;
-  const urls = [...new Set([art.large_file_url, art.file_url].filter(value => typeof value === 'string' && mediaUrl.test(value)))];
+  const urls = [...new Set([art.large_file_url, art.file_url].filter(value => {
+    if (typeof value !== 'string' || !mediaUrl.test(value)) return false;
+    return !(value === art.file_url && Number.isFinite(art.file_size) && art.file_size > maxImageBytes);
+  }))];
   let image;
   for (const url of urls) {
     // Allow image streams to use the full remaining deadline instead of aborting
@@ -182,14 +240,14 @@ function lastClosedChart(scheduledAt) {
   return new Date(Date.UTC(+year, month - 1, day - 1)).toISOString().slice(0, 10);
 }
 
-async function fetchPopular(date, scale, limit, page = 1, deadline, cache) {
-  const posts = await getJson('/explore/posts/popular.json', { date, scale, limit, page }, deadline, false, cache);
+async function fetchPopular(date, scale, limit, page = 1, options, legacyCache) {
+  const posts = await getJson('/explore/posts/popular.json', { date, scale, limit, page }, options, false, legacyCache);
   if (!Array.isArray(posts)) throw Error('图库未返回热门榜列表');
   return posts.slice(0, limit);
 }
 
 module.exports = {
-  ratingLabels, allRatings, defaultRatings, brief, ratingTerms, createTtlCache,
+  ratingLabels, allRatings, defaultRatings, brief, splitHead, ratingTerms, createTtlCache,
   queryFailure, deliveryFailure, getJson, allowedArtwork, originalCredit,
   readArtwork, lastClosedChart, fetchPopular,
 };

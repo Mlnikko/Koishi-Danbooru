@@ -1,6 +1,5 @@
 'use strict';
 const fs = require('node:fs');
-const path = require('node:path');
 const { randomUUID } = require('node:crypto');
 
 function writeAtomic(file, value, { exclusive = false } = {}) {

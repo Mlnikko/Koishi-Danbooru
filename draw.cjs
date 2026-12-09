@@ -1,7 +1,7 @@
 'use strict';
 const { h } = require('koishi');
 const {
-  defaultRatings, ratingTerms, queryFailure, deliveryFailure, getJson, readArtwork, fetchPopular,
+  defaultRatings, splitHead, ratingTerms, queryFailure, deliveryFailure, getJson, readArtwork, fetchPopular,
 } = require('./gallery.cjs');
 const { browseCommands, runBrowseCommand } = require('./browse.cjs');
 
@@ -17,11 +17,17 @@ function isDrawTag(tag) {
   return typeof tag === 'string' && tagNamePattern.test(tag);
 }
 
+function resolveExcluded(options = {}) {
+  if (options.excluded instanceof Set) return options.excluded;
+  return new Set([...(options.excludedTags ?? defaultExcludedTags)].map(tag => tag.toLowerCase()));
+}
+
 async function searchTags(keyword, excluded = new Set(), cache) {
   const term = typeof keyword === 'string' ? keyword.trim() : '';
   if (!term || term.length > maxTagLength) return searchUsage;
-  const query = new URLSearchParams({ 'search[type]': 'tag', 'search[query]': term, limit: String(suggestionLimit * 2) });
-  const matches = await getJson('/autocomplete.json', query, undefined, false, cache);
+  const matches = await getJson('/autocomplete.json', {
+    'search[type]': 'tag', 'search[query]': term, limit: suggestionLimit * 2,
+  }, { cache });
   if (!Array.isArray(matches)) throw Error('图库未返回标签列表');
   const tags = [...new Set(matches.map(match => match?.value)
     .filter(tag => isDrawTag(tag) && !excluded.has(tag.toLowerCase())))].slice(0, suggestionLimit);
@@ -39,11 +45,11 @@ async function fetchArtwork(tags, excludedTags, allowedRatings) {
     queryTags.add('-' + tag);
   }
   const ratings = ratingTerms(allowedRatings);
-  const query = new URLSearchParams({ tags: [...ratings, ...queryTags].join(' ') });
+  const params = { tags: [...ratings, ...queryTags].join(' ') };
   for (let attempt = 0; attempt < 3; attempt++) {
-    const art = await getJson('/posts/random.json', query, deadline, hasUserTags);
+    const art = await getJson('/posts/random.json', params, { deadline, allowMissing: hasUserTags });
     if (art === undefined) return;
-    const image = await readArtwork(art, excludedTags, deadline, allowedRatings);
+    const image = await readArtwork(art, excludedTags, { deadline, allowedRatings });
     if (image) return image;
   }
   if (!hasUserTags) throw Error('图库未返回符合抽取条件的插画');
@@ -56,9 +62,14 @@ async function sendImage(session, bytes, mime) {
 }
 
 async function randomArtwork(tags, excludedTags = defaultExcludedTags, allowedRatings = defaultRatings) {
-  if (!Array.isArray(tags) || tags.length > maxDrawTags
-    || !tags.every(tag => typeof tag === 'string' && isDrawTag(tag.replace(/^-/, '')))) return tagUsage;
-  const normalized = [...new Set(tags.map(tag => tag.toLowerCase()))];
+  if (!Array.isArray(tags)) return tagUsage;
+  const uniqueTags = new Set();
+  for (const tag of tags) {
+    if (typeof tag !== 'string' || !isDrawTag(tag.replace(/^-/, ''))) return tagUsage;
+    uniqueTags.add(tag.toLowerCase());
+    if (uniqueTags.size > maxDrawTags) return tagUsage;
+  }
+  const normalized = [...uniqueTags];
   const excluded = new Set([...excludedTags].map(tag => tag.toLowerCase()));
   for (const tag of normalized) if (tag.startsWith('-')) excluded.add(tag.slice(1));
   if (normalized.some(tag => excluded.has(tag))) return '要抽取的标签已被排除，请换个标签再试。';
@@ -75,6 +86,15 @@ function drawOnlyHelp(allowedRatings) {
   ].join('\n');
 }
 
+async function runQuery(logger, allowSyntax, fn) {
+  try {
+    return await fn();
+  } catch (err) {
+    logger?.warn('Danbooru 图库查询失败：' + err.message);
+    return queryFailure(err, allowSyntax);
+  }
+}
+
 async function deliverResult(session, logger, result) {
   if (typeof result === 'string') return h.escape(result);
   try {
@@ -86,66 +106,33 @@ async function deliverResult(session, logger, result) {
 }
 
 async function handleSearch(session, logger, keyword = '', options = {}) {
-  const { excludedTags = defaultExcludedTags, cache } = options;
-  const excluded = new Set([...excludedTags].map(tag => tag.toLowerCase()));
-  try {
-    return h.escape(await searchTags(h.unescape(keyword).trim(), excluded, cache));
-  } catch (err) {
-    logger?.warn('Danbooru 图库查询失败：' + err.message);
-    return queryFailure(err, false);
-  }
+  const excluded = resolveExcluded(options);
+  return runQuery(logger, false, async () => h.escape(await searchTags(h.unescape(keyword).trim(), excluded, options.cache)));
 }
 
 async function handleBrowse(session, logger, subcommand, rawArgs = '', options = {}) {
-  const {
-    excludedTags = defaultExcludedTags,
-    allowedRatings = defaultRatings,
-    enableBrowse = true,
-    page,
-    cache,
-  } = options;
+  const { allowedRatings = defaultRatings, enableBrowse = true, page, cache } = options;
   const key = String(subcommand || '').trim().toLowerCase();
   if (!enableBrowse) {
     return h.escape(key === 'help' ? drawOnlyHelp(allowedRatings) : '图库浏览功能未启用。');
   }
-  const excluded = new Set([...excludedTags].map(tag => tag.toLowerCase()));
-  let result;
-  try {
-    result = await runBrowseCommand(key, h.unescape(rawArgs).trim(), excluded, allowedRatings, { page, cache });
-  } catch (err) {
-    logger?.warn('Danbooru 图库查询失败：' + err.message);
-    return queryFailure(err, true);
-  }
+  const excluded = resolveExcluded(options);
+  const result = await runQuery(logger, true, () =>
+    runBrowseCommand(key, h.unescape(rawArgs).trim(), excluded, allowedRatings, { page, cache }));
   return deliverResult(session, logger, result);
 }
 
 async function handleDraw(session, logger, value = '', options = {}) {
-  const {
-    excludedTags = defaultExcludedTags,
-    allowedRatings = defaultRatings,
-    enableBrowse = true,
-    cache,
-  } = options;
+  const { allowedRatings = defaultRatings, enableBrowse = true, cache } = options;
   const input = h.unescape(value).trim();
-  const search = /^search(?:\s+([\s\S]+))?$/i.exec(input);
-  if (search) return handleSearch(session, logger, search[1] || '', { excludedTags, cache });
-
-  const space = input.search(/\s/);
-  const head = (space === -1 ? input : input.slice(0, space)).toLowerCase();
-  const rest = space === -1 ? '' : input.slice(space + 1);
+  const [head, rest] = splitHead(input);
+  const excluded = resolveExcluded(options);
+  if (head === 'search') return handleSearch(session, logger, rest, { excluded, cache });
   if (head === 'help' || (enableBrowse && browseCommands.has(head))) {
-    return handleBrowse(session, logger, head, rest, { excludedTags, allowedRatings, enableBrowse, cache });
+    return handleBrowse(session, logger, head, rest, { excluded, allowedRatings, enableBrowse, cache });
   }
-
-  const excluded = new Set([...excludedTags].map(tag => tag.toLowerCase()));
-  let result;
-  try {
-    const tags = input ? [...new Set(input.toLowerCase().split(/\s+/))] : [];
-    result = await randomArtwork(tags, excluded, allowedRatings);
-  } catch (err) {
-    logger?.warn('Danbooru 图库查询失败：' + err.message);
-    return queryFailure(err, false);
-  }
+  const tags = input ? input.split(/\s+/) : [];
+  const result = await runQuery(logger, false, () => randomArtwork(tags, excluded, allowedRatings));
   return deliverResult(session, logger, result);
 }
 

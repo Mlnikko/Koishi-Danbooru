@@ -47,7 +47,7 @@ function setup(t, settings = {}) {
   function load(options = {}) {
     const events = {};
     const config = plugin.Config({ dailyPush: [{ groupId: group, time: '09:30', count: 3 }], ...settings, ...options });
-    plugin.apply({ baseDir: root, bots: [bot], filter: () => true, set() {},
+    plugin.apply({ baseDir: root, bots: [bot], filter: () => true, set(name, service) { events[name] = service; },
       logger: () => ({ info() {}, warn: message => warnings.push(message) }),
       on: (event, fn) => { events[event] = fn; }, setTimeout: fn => { events.start = fn; }, setInterval: fn => { events.tick = fn; },
     }, config);
@@ -257,4 +257,40 @@ test('shrinking count below already consumed slots writes the done marker withou
   await shrunk.start();
   assert.deepEqual(s.charts, ['2026-12-05']);
   assert.equal(s.messages.length, 1);
+});
+
+test('staggered daily groups within cache TTL reuse cached popular chart', async t => {
+  const s = setup(t, { dailyPush: [
+    { groupId: 'g1', time: '09:30', count: 1 },
+    { groupId: 'g2', time: '09:31', count: 1 },
+  ] });
+  s.add(1);
+  const app = s.load();
+  await app.start();
+  s.at('2026-12-07T09:30:05+08:00');
+  await app.tick();
+  s.at('2026-12-07T09:30:30+08:00');
+  await app.tick();
+  assert.deepEqual(s.charts, ['2026-12-05']);
+  assert.equal(s.messages.length, 1);
+  s.at('2026-12-07T09:31:00+08:00');
+  await app.tick();
+  assert.deepEqual(s.charts, ['2026-12-05']);
+  assert.equal(s.messages.length, 2);
+});
+
+test('editing a popular result leaves the cached chart and daily delivery intact', async t => {
+  const s = setup(t);
+  s.add(42);
+  const app = s.load();
+  await app.start();
+  const [post] = await app.danbooru.popular();
+  post.rating = 'e';
+
+  s.at('2026-12-07T09:30:00+08:00');
+  await app.tick();
+  assert.deepEqual(s.uploads, [[s.group, 'danbooru-42.jpg']]);
+  assert.equal(s.messages.length, 1);
+  assert.equal((await app.danbooru.popular())[0].rating, 'g');
+  assert.deepEqual(s.charts, ['2026-12-05']);
 });

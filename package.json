@@ -1,6 +1,6 @@
 {
   "name": "koishi-plugin-danbooru",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "跨平台 Koishi Danbooru 插画插件，支持随机抽图、图库浏览、服务复用与 QQ 群定时日榜",
   "main": "index.cjs",
   "types": "index.d.ts",

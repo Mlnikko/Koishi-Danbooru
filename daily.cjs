@@ -5,7 +5,14 @@ const { Universal } = require('koishi');
 const { fetchPopular, readArtwork, lastClosedChart } = require('./gallery.cjs');
 const { writeAtomic } = require('./state.cjs');
 
-const beijingDay = timestamp => new Date(timestamp + 8 * 3600000).toISOString().slice(0, 10);
+const beijingOffsetMs = 8 * 3600_000;
+const dayMs = 86_400_000;
+const beijingDay = timestamp => new Date(timestamp + beijingOffsetMs).toISOString().slice(0, 10);
+const beijingDayStart = timestamp => Math.floor((timestamp + beijingOffsetMs) / dayMs) * dayMs - beijingOffsetMs;
+const parseTimeOffsetMs = time => {
+  const [hours, minutes] = time.split(':').map(Number);
+  return (hours * 60 + minutes) * 60_000;
+};
 const dayPattern = /^\d{4}-\d{2}-\d{2}$/;
 const defaultRetentionDays = 14;
 const baseRetryMs = 5 * 60_000;
@@ -66,24 +73,25 @@ const qqDeliverer = {
   },
 };
 
-function pruneOldDailyDirs(root, groupId, today, retentionDays = defaultRetentionDays) {
+async function pruneOldDailyDirs(root, groupId, today, now, retentionDays = defaultRetentionDays) {
   if (!(retentionDays > 0)) return;
-  const cutoff = beijingDay(Date.parse(today + 'T00:00:00+08:00') - retentionDays * 86_400_000);
+  const cutoff = beijingDay(now - retentionDays * dayMs);
   const groupDir = path.join(root, 'daily', groupId);
   let entries;
-  try { entries = fs.readdirSync(groupDir, { withFileTypes: true }); }
+  try { entries = await fs.promises.readdir(groupDir, { withFileTypes: true }); }
   catch { return; }
-  for (const entry of entries) {
-    if (!entry.isDirectory() || !dayPattern.test(entry.name) || entry.name >= cutoff || entry.name === today) continue;
-    try { fs.rmSync(path.join(groupDir, entry.name), { recursive: true, force: true }); } catch {}
-  }
+  await Promise.all(entries
+    .filter(entry => entry.isDirectory() && dayPattern.test(entry.name) && entry.name < cutoff && entry.name !== today)
+    .map(entry => fs.promises.rm(path.join(groupDir, entry.name), { recursive: true, force: true }).catch(() => {})));
 }
 
 function startDailyPush(ctx, rows, root, excludedTags, logger, allowedRatings, options = {}) {
-  const { deliverer = qqDeliverer, retentionDays = defaultRetentionDays } = options;
-  const active = new Set(), finished = new Map(), retryAt = new Map(), rejectStreak = new Map();
-  let closed = false, ready = false, lastPrunedDay = '';
   if (new Set(rows.map(row => row.groupId)).size !== rows.length) throw Error('每个 QQ 群只能配置一条日榜投放计划');
+  if (!rows.length || allowedRatings?.length === 0) return;
+  const { deliverer = qqDeliverer, retentionDays = defaultRetentionDays, cache } = options;
+  const active = new Set(), finished = new Map(), retryAt = new Map(), rejectStreak = new Map();
+  const schedule = rows.map(row => ({ ...row, offsetMs: parseTimeOffsetMs(row.time) }));
+  let closed = false, ready = false, lastPrunedDay = '';
 
   async function deliver(row, day, chart, loadPosts, loadImage) {
     const dir = path.join(root, 'daily', row.groupId, day);
@@ -94,6 +102,7 @@ function startDailyPush(ctx, rows, root, excludedTags, logger, allowedRatings, o
     const slots = fs.existsSync(dir)
       ? fs.readdirSync(dir).filter(name => /^(?:[1-9]|10)\.json$/.test(name))
       : [];
+    const usedSlots = new Set(slots);
     for (const slot of slots) {
       try { used.add(JSON.parse(fs.readFileSync(path.join(dir, slot), 'utf8'))); }
       catch { throw Error(`日榜投放记录文件损坏：${slot}`); }
@@ -121,8 +130,10 @@ function startDailyPush(ctx, rows, root, excludedTags, logger, allowedRatings, o
       if (!image || !current()) continue;
       const media = await deliverer.upload(target, image, post.id);
       if (!current()) return false;
-      while (slots.includes(nextSlot + '.json')) nextSlot++;
-      const slot = path.join(dir, nextSlot + '.json');
+      while (usedSlots.has(nextSlot + '.json')) nextSlot++;
+      const slotName = nextSlot + '.json';
+      const slot = path.join(dir, slotName);
+      usedSlots.add(slotName);
       nextSlot++;
       try { writeAtomic(slot, JSON.stringify(post.id), { exclusive: true }); }
       catch (err) { if (err.code === 'EEXIST') return false; throw err; }
@@ -149,33 +160,38 @@ function startDailyPush(ctx, rows, root, excludedTags, logger, allowedRatings, o
     const now = Date.now(), day = beijingDay(now);
     if (day !== lastPrunedDay) {
       lastPrunedDay = day;
-      for (const row of rows) {
-        rejectStreak.delete(row.groupId);
-        pruneOldDailyDirs(root, row.groupId, day, retentionDays);
-      }
+      for (const row of schedule) rejectStreak.delete(row.groupId);
+      await Promise.all(schedule.map(row => pruneOldDailyDirs(root, row.groupId, day, now, retentionDays)));
     }
+    const dayStart = beijingDayStart(now);
+    const due = schedule.filter(row => {
+      const group = row.groupId;
+      return !closed && now >= dayStart + row.offsetMs && !active.has(group)
+        && finished.get(group) !== day && !(now < retryAt.get(group));
+    });
+    if (!due.length) return;
     const charts = new Map();
     const images = new Map();
     const loadPosts = date => {
-      if (!charts.has(date)) charts.set(date, fetchPopular(date, 'day', 10));
+      if (!charts.has(date)) charts.set(date, fetchPopular(date, 'day', 10, 1, { cache }));
       return charts.get(date);
     };
     // Deduplicate identical top-10 artwork downloads across groups within one tick.
     const loadImage = post => {
       const key = post?.id;
-      if (!Number.isSafeInteger(key)) return readArtwork(post, excludedTags, undefined, allowedRatings);
-      if (!images.has(key)) images.set(key, readArtwork(post, excludedTags, undefined, allowedRatings));
+      if (!Number.isSafeInteger(key)) return readArtwork(post, excludedTags, { allowedRatings });
+      if (!images.has(key)) images.set(key, readArtwork(post, excludedTags, { allowedRatings }));
       return images.get(key);
     };
-    await Promise.all(rows.map(async row => {
+    await Promise.all(due.map(async row => {
       const group = row.groupId;
-      const scheduledAt = Date.parse(day + 'T' + row.time + ':00+08:00');
-      if (closed || now < scheduledAt || active.has(group) || finished.get(group) === day || now < retryAt.get(group)) return;
+      const scheduledAt = dayStart + row.offsetMs;
       active.add(group);
       try {
         if (await deliver(row, day, lastClosedChart(scheduledAt), loadPosts, loadImage)) {
           finished.set(group, day);
           rejectStreak.delete(group);
+          retryAt.delete(group);
         }
       } catch (err) {
         let backoff = baseRetryMs;

@@ -33,8 +33,10 @@ jobs:
         run: |
           VERSION="$(node -p "require('./package.json').version")"
           LOCK_VERSION="$(node -p "require('./package-lock.json').version")"
+          LOCK_ROOT_VERSION="$(node -p "require('./package-lock.json').packages[''].version")"
           test "$GITHUB_REF_NAME" = "v$VERSION"
           test "$VERSION" = "$LOCK_VERSION"
+          test "$VERSION" = "$LOCK_ROOT_VERSION"
           git merge-base --is-ancestor HEAD refs/remotes/origin/main
       - run: npm ci --ignore-scripts
       - run: npm test
@@ -49,7 +51,7 @@ jobs:
           npm install --ignore-scripts --no-audit --no-fund "$RUNNER_TEMP"/package/*.tgz koishi@4.18.11
           node --input-type=commonjs <<'NODE'
           const assert = require('node:assert/strict');
-          const { App } = require('koishi');
+          const { App, Context } = require('koishi');
           (async () => {
             const app = new App();
             const fork = app.plugin(require('koishi-plugin-danbooru'), {});
@@ -58,6 +60,7 @@ jobs:
               assert.ok(fork.isActive);
               assert.ifError(fork.runtime.error);
               assert.ok(app.danbooru);
+              assert.ok(Reflect.getOwnPropertyDescriptor(app.get('danbooru'), Context.current)?.value);
               assert.ok(app.$commander.get('danbooru.posts'));
             } finally { await app.stop(); }
           })().catch(err => { console.error(err); process.exitCode = 1; });

@@ -33,6 +33,7 @@ export interface DanbooruPost {
   file_url?: string;
   large_file_url?: string;
   file_ext?: string;
+  file_size?: number;
   image_width?: number;
   image_height?: number;
   score?: number;
@@ -56,9 +57,9 @@ export interface ArtworkMedia {
 
 export interface DanbooruService {
   readonly config: {
-    ratings: Rating[];
-    excludedTags: string[];
-    enableBrowse: boolean;
+    readonly ratings: readonly Rating[];
+    readonly excludedTags: readonly string[];
+    readonly enableBrowse: boolean;
   };
   readonly tagNamePattern: RegExp;
   isAllowed(post: DanbooruPost): boolean;

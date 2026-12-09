@@ -7,7 +7,7 @@ const path = require('node:path');
 const { App, Bot, h } = require('koishi');
 const plugin = require('..');
 
-async function setup(t, config = {}, { platform = 'onebot', prefix = ['', '/'] } = {}) {
+async function setup(t, config = {}, { platform = 'onebot', prefix = ['', '/'], beforePlugin } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'koishi-danbooru-'));
   const app = new App({ prefix });
   app.baseDir = root;
@@ -19,6 +19,7 @@ async function setup(t, config = {}, { platform = 'onebot', prefix = ['', '/'] }
   }
   let bot;
   const botFork = app.plugin(ctx => { bot = new TestBot(ctx, {}, platform); bot.user = { id: 'bot' }; });
+  if (beforePlugin) app.plugin(beforePlugin);
   const draw = app.plugin(plugin, config);
   t.after(async () => { await botFork.dispose(); await app.stop(); fs.rmSync(root, { recursive: true, force: true }); });
   await app.start();
@@ -261,15 +262,23 @@ test('plugin exposes danbooru Koishi service to consumers and disposes it cleanl
     ctx.on('dispose', () => { disposed = true; });
   });
   await app.lifecycle.flush();
+  const { Context } = require('koishi');
+  const service = app.get('danbooru');
+  const owner = Reflect.getOwnPropertyDescriptor(service, Context.current)?.value;
+  assert.equal(owner?.scope?.uid, draw.runtime.uid);
+  assert.equal(Object.prototype.propertyIsEnumerable.call(service, Context.current), false);
   assert.ok(api);
   assert.deepEqual(api.config, { ratings: ['g'], excludedTags: ['furry'], enableBrowse: true });
+  assert.equal(Object.isFrozen(api.config), true);
+  assert.equal(Object.isFrozen(api.config.ratings), true);
   assert.equal(api.isAllowed(post), true);
   assert.equal(api.isAllowed({ ...post, rating: 'e' }), false);
   assert.equal(await api.searchTags('miku'), '发送任一命令即可按标签抽图\n/danbooru hatsune_miku');
-  const drawn = await api.random(['Hatsune_Miku', 'hatsune_miku']);
+  const drawn = await api.random(['Hatsune_Miku', 'hatsune_miku', 'snow']);
   assert.deepEqual(drawn.bytes, bytes);
   assert.equal(drawn.id, 42);
   assert.match(await api.random(['not valid', 123]), /最多填写两个/);
+  assert.match(await api.random(Array(1)), /最多填写两个/);
   assert.equal((await api.getPost(42)).id, 42);
   assert.equal(await api.getPost(99), undefined);
   assert.equal((await api.popular('2026-12-05', 'day', 1)).length, 1);
@@ -402,3 +411,57 @@ test('duplicate draw tags deduplicate and missing large_file_url falls back to f
   assert.deepEqual(queries, ['-rating:e cat_ears -furry']);
   assert.equal(sent.at(-1), 'Danbooru 图号 77');
 });
+
+function installHelp(ctx) {
+  const addHelp = cmd => ctx.command(cmd.name)
+    .option('help', '-h, --help', { hidden: true })
+    .before(({ options }) => { if (options.help) return 'HELP ' + cmd.name; }, true);
+  for (const cmd of ctx.$commander._commandList) addHelp(cmd);
+  ctx.on('command-added', addHelp);
+}
+
+async function checkCommandOptions(t, order) {
+  const { app, send, sent } = await setup(t, { excludedTags: [] }, { beforePlugin: order === 'before' ? installHelp : undefined });
+  const imageUrl = 'https://cdn.donmai.us/original/art.jpg';
+  const image = Buffer.alloc(40);
+  image.set([0xff, 0xd8, 0xff]);
+  const calls = [];
+  t.mock.method(globalThis, 'fetch', async input => {
+    if (input === imageUrl) return new Response(image);
+    const parsed = new URL(input);
+    calls.push({ pathname: parsed.pathname, tags: parsed.searchParams.get('tags'), page: parsed.searchParams.get('page') });
+    if (parsed.pathname === '/posts/random.json') return Response.json({ id: 88, rating: 'g', tag_string: 'scenery', file_url: imageUrl });
+    return Response.json([{ id: 88, rating: 'g', tag_string: 'scenery', score: 5, file_url: imageUrl }]);
+  });
+
+  if (order === 'after') app.plugin(installHelp);
+  await app.lifecycle.flush();
+  await send('alice', '/danbooru --help');
+  await send('alice', '/danbooru.posts -h');
+  assert.deepEqual(sent, ['HELP danbooru', 'HELP danbooru.posts']);
+
+  await send('alice', '/danbooru -hatsune_miku -pink_hair');
+  await send('alice', '/danbooru.posts -pink_hair');
+  await send('alice', '/danbooru.posts -highres');
+  await send('alice', '/danbooru.posts -p 3 scenery');
+  await send('alice', '/danbooru posts -p 3 scenery');
+  await send('alice', '/danbooru.posts scenery -p 2');
+  await send('alice', '/danbooru.posts -p 0 scenery');
+  await send('alice', '/danbooru.posts scenery --page 2 -p 3');
+
+  assert.deepEqual(calls, [
+    { pathname: '/posts/random.json', tags: '-rating:e -hatsune_miku -pink_hair', page: null },
+    { pathname: '/posts.json', tags: '-rating:e -pink_hair', page: '1' },
+    { pathname: '/posts.json', tags: '-rating:e -highres', page: '1' },
+    { pathname: '/posts.json', tags: '-rating:e scenery', page: '3' },
+    { pathname: '/posts.json', tags: '-rating:e scenery', page: '3' },
+    { pathname: '/posts.json', tags: '-rating:e scenery', page: '2' },
+  ]);
+  assert.match(sent.at(-2), /用法 \/danbooru posts/);
+  assert.match(sent.at(-1), /用法 \/danbooru posts/);
+}
+
+for (const order of ['before', 'after']) {
+  test('negative tags, help and page flags coexist with help loaded ' + order + ' Danbooru',
+    t => checkCommandOptions(t, order));
+}

@@ -2,7 +2,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { browse } = require('../browse.cjs');
-const { createTtlCache } = require('../gallery.cjs');
+const { createTtlCache, getJson, lastClosedChart } = require('../gallery.cjs');
 
 const allowed = {
   id: 42, rating: 'g', tag_string: 'scenery', file_url: 'https://cdn.donmai.us/original/art.jpg',
@@ -23,8 +23,8 @@ function gallery(t, handler) {
 test('malformed ids, dates, page numbers and unknown commands do not reach the gallery', async t => {
   const network = gallery(t, assert.fail);
   for (const cmd of ['post ../1', 'info 0', 'commentary 9007199254740992', 'popular 2025-02-29',
-    'viewed week', 'hot 2024-01-12 extra', 'posts sky --page -1', 'posts --page 2 sky',
-    'posts --page 1001', 'count --page 2']) {
+    'viewed week', 'hot 2024-01-12 extra', 'posts sky --page -1', 'posts sky --page',
+    'posts -p 2 -p 3 sky', 'posts sky --page 2 -p 3', 'posts --page 1001', 'count --page 2']) {
     assert.match(await browse(cmd, excluded), /用法/, cmd);
   }
   for (const unknown of ['history post 1', 'events 1', 'votes 1', 'missed']) {
@@ -64,7 +64,9 @@ test('search and rankings keep original positions, auto-apply rating filter, and
     assert.deepEqual(msg.split('\n').slice(1, -1), ['16. /danbooru post 42 · G · artist · 10 分']);
     assert.ok(msg.endsWith('/danbooru ' + input + ' --page 3'));
   }
-  assert.deepEqual(seenTags, ['sky rating:g', '-rating:e sky']);
+  assert.match(await browse('posts --page 2 sky', excluded), /第 2 页[\s\S]*16\. \/danbooru post 42/);
+  assert.match(await browse('posts -p 2 sky', excluded), /第 2 页[\s\S]*16\. \/danbooru post 42/);
+  assert.deepEqual(seenTags, ['sky rating:g', '-rating:e sky', '-rating:e sky', '-rating:e sky']);
 });
 
 test('post commands require a current public allowed post before fetching commentary', async t => {
@@ -156,4 +158,115 @@ test('malformed upstream non-array responses throw descriptive errors', async t 
   for (const input of ['related sky', 'wiki sky', 'posts sky']) {
     await assert.rejects(() => browse(input, excluded), /图库未返回/, input);
   }
+});
+
+test('cache deduplicates concurrent lookups, caches missing resources, and streams abort early on invalid media', async t => {
+  const { readArtwork } = require('../gallery.cjs');
+  const cache = createTtlCache({ ttlMs: 60_000 });
+  let relatedHits = 0, commentaryHits = 0, releaseWait;
+  const hold = new Promise(resolve => { releaseWait = resolve; });
+  const fetchedUrls = [];
+  let cancelled = false;
+  t.mock.method(globalThis, 'fetch', async input => {
+    fetchedUrls.push(input);
+    const { pathname } = new URL(input);
+    if (pathname === '/related_tag.json') {
+      relatedHits++;
+      await hold;
+      return Response.json({ related_tags: [{ tag: { name: 'cloud' } }] });
+    }
+    if (pathname === '/posts/42.json') return Response.json(allowed);
+    if (pathname === '/posts/42/artist_commentary.json') {
+      commentaryHits++;
+      return new Response(null, { status: 404 });
+    }
+    if (pathname === '/sample/bad.jpg') {
+      let pulls = 0;
+      return new Response(new ReadableStream({
+        pull(controller) {
+          pulls++;
+          if (pulls === 1) controller.enqueue(Buffer.from('<html>not image</html>'));
+          else assert.fail('non-image stream should cancel after first chunk');
+        },
+        cancel() { cancelled = true; },
+      }, { highWaterMark: 0 }));
+    }
+    assert.fail(pathname);
+  });
+
+  const p1 = browse('related sky', excluded, undefined, { cache });
+  const p2 = browse('related sky', excluded, undefined, { cache });
+  releaseWait();
+  const [r1, r2] = await Promise.all([p1, p2]);
+  assert.equal(r1, r2);
+  assert.equal(relatedHits, 1, 'concurrent identical queries should share one in-flight request');
+
+  assert.match(await browse('commentary 42', excluded, undefined, { cache }), /没有画师自述/);
+  assert.match(await browse('commentary 42', excluded, undefined, { cache }), /没有画师自述/);
+  assert.equal(commentaryHits, 1, '404 commentary should be negatively cached');
+
+  const badResult = await readArtwork({
+    ...allowed,
+    large_file_url: 'https://cdn.donmai.us/sample/bad.jpg',
+    file_url: 'https://cdn.donmai.us/original/huge.jpg',
+    file_size: 6_000_000,
+  }, excluded);
+  assert.equal(badResult, undefined);
+  assert.equal(cancelled, true);
+  assert.equal(fetchedUrls.includes('https://cdn.donmai.us/original/huge.jpg'), false,
+    'oversized file_url should be skipped based on file_size metadata');
+});
+
+test('clearing the cache during a lookup leaves the new lookup and its result intact', async t => {
+  const cache = createTtlCache();
+  const replies = [];
+  t.mock.method(globalThis, 'fetch', () => new Promise(resolve => replies.push(resolve)));
+  const lookup = () => getJson('/tags.json', undefined, { cache });
+  const old = lookup();
+  cache.clear();
+  const fresh = lookup();
+  replies[0](Response.json('old'));
+  assert.equal(await old, 'old');
+  const concurrent = lookup();
+  assert.equal(replies.length, 2);
+  replies[1](Response.json('fresh'));
+  assert.deepEqual(await Promise.all([fresh, concurrent, lookup()]), ['fresh', 'fresh', 'fresh']);
+  assert.equal(await lookup(), 'fresh');
+  assert.equal(replies.length, 2);
+});
+
+test('parallel optional and required lookups keep their 404 semantics in either order', async t => {
+  t.mock.method(globalThis, 'fetch', async () => new Response(null, { status: 404 }));
+  for (const optionalFirst of [true, false]) {
+    const cache = createTtlCache();
+    const lookup = allowMissing => getJson('/wiki_pages/123.json', undefined, { allowMissing, cache });
+    const first = lookup(optionalFirst), second = lookup(!optionalFirst);
+    await Promise.all([
+      assert.rejects(optionalFirst ? second : first, err => err.cause?.status === 404),
+      (optionalFirst ? first : second).then(value => assert.equal(value, undefined)),
+    ]);
+  }
+});
+
+test('a short deadline expires independently while a shared lookup finishes for another caller', async t => {
+  for (const shortFirst of [true, false]) {
+    const cache = createTtlCache();
+    let reply;
+    const network = t.mock.method(globalThis, 'fetch', () => new Promise(resolve => { reply = resolve; }));
+    const lookup = short => getJson('/artists.json', undefined, {
+      cache, deadline: performance.now() + (short ? 15 : 3_000),
+    });
+    const first = lookup(shortFirst), second = lookup(!shortFirst);
+    await assert.rejects(shortFirst ? first : second, /超时/);
+    reply(Response.json('found'));
+    assert.equal(await (shortFirst ? second : first), 'found');
+    assert.equal(network.mock.callCount(), 1);
+    network.mock.restore();
+  }
+});
+
+test('the last closed chart follows New York midnight across leap day and daylight saving time', () => {
+  assert.equal(lastClosedChart(Date.parse('2024-03-01T05:00:00Z')), '2024-02-29');
+  assert.equal(lastClosedChart(Date.parse('2024-07-01T03:59:59Z')), '2024-06-29');
+  assert.equal(lastClosedChart(Date.parse('2024-07-01T04:00:00Z')), '2024-06-30');
 });

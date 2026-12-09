@@ -1,6 +1,6 @@
 'use strict';
 const path = require('node:path');
-const { Schema } = require('koishi');
+const { Argv, Context, Schema } = require('koishi');
 const {
   handleDraw, handleSearch, handleBrowse, searchTags, randomArtwork, tagNamePattern, defaultExcludedTags,
 } = require('./draw.cjs');
@@ -34,65 +34,70 @@ exports.Config = Schema.object({
     .description('日榜投放记录目录（相对 Koishi 的 baseDir）。'),
 });
 
-function createService(excluded, allowedRatings, enableBrowse, cache) {
-  return {
-    config: {
-      ratings: [...allowedRatings],
-      excludedTags: [...excluded],
+function createService(ctx, excluded, allowedRatings, enableBrowse, cache) {
+  const service = {
+    config: Object.freeze({
+      ratings: Object.freeze([...allowedRatings]),
+      excludedTags: Object.freeze([...excluded]),
       enableBrowse,
-    },
+    }),
     tagNamePattern,
     isAllowed: post => allowedArtwork(post, excluded, allowedRatings),
     lastClosedChart,
     searchTags: keyword => searchTags(keyword, excluded, cache),
-    random(tags = []) {
-      const normalized = Array.isArray(tags)
-        ? [...new Set(tags.map(tag => (typeof tag === 'string' ? tag.toLowerCase() : tag)))]
-        : tags;
-      return randomArtwork(normalized, excluded, allowedRatings);
-    },
+    random: (tags = []) => randomArtwork(tags, excluded, allowedRatings),
     browse: input => browse(input, excluded, allowedRatings, { cache }),
     async getPost(id) {
       if (!allowedRatings.length || !Number.isSafeInteger(id) || id <= 0) return;
-      const post = await getJson('/posts/' + id + '.json', {}, undefined, true);
+      const post = await getJson('/posts/' + id + '.json', undefined, { allowMissing: true });
       if (post?.id === id && allowedArtwork(post, excluded, allowedRatings)) return post;
     },
-    popular: (date = lastClosedChart(Date.now()), scale = 'day', limit = 10, page = 1) =>
-      fetchPopular(date, scale, limit, page, undefined, cache),
-    readArtwork: (post, deadline) => readArtwork(post, excluded, deadline, allowedRatings),
+    popular: async (date = lastClosedChart(Date.now()), scale = 'day', limit = 10, page = 1) =>
+      structuredClone(await fetchPopular(date, scale, limit, page, { cache })),
+    readArtwork: (post, deadline) => readArtwork(post, excluded, { deadline, allowedRatings }),
     formatError: (err, allowSyntax = false) => queryFailure(err, allowSyntax),
   };
+  Object.defineProperty(service, Context.current, { value: ctx, enumerable: false });
+  return service;
+}
+
+function preserveNegativeTags(cmd) {
+  const parse = cmd.parse;
+  function parseTags(input, terminator) {
+    const argv = typeof input === 'string' ? Argv.parse(input, terminator) : input;
+    // Start Koishi's greedy text argument before a tag like -highres can be
+    // parsed as grouped short options. The empty token adds no text or spacing.
+    const index = argv.tokens?.findIndex(token => !token.quoted && /^-[^-\s=][^\s=]/.test(token.content));
+    if (index >= 0) argv.tokens.splice(index, 0, { content: '', quoted: false, inters: [], terminator: '' });
+    return parse.call(this, argv);
+  }
+  cmd.parse = parseTags;
+  return () => { if (cmd.parse === parseTags) cmd.parse = parse; };
 }
 
 exports.apply = (ctx, config = {}) => {
   const pushRows = config.dailyPush || [];
-  if (new Set(pushRows.map(row => row.groupId)).size !== pushRows.length) {
-    throw Error('每个 QQ 群只能配置一条日榜投放计划');
-  }
   const base = ctx.baseDir || process.cwd();
   const logger = ctx.logger('danbooru');
   const allowed = new Set((config.allowedUsers || []).map(id => id.trim()).filter(Boolean));
-  const excludedTags = config.excludedTags?.map(tag => tag.toLowerCase());
-  const excluded = new Set(excludedTags ?? defaultExcludedTags);
+  const allowAllDirect = !allowed.size || allowed.has('*');
+  const excluded = new Set((config.excludedTags ?? defaultExcludedTags).map(tag => tag.toLowerCase()));
   const allowedRatings = Object.keys(ratingLabels).filter(rating => (config.ratings ?? defaultRatings).includes(rating));
   const enableBrowse = config.enableBrowse !== false;
   const cache = createTtlCache();
+  startDailyPush(ctx, pushRows, path.resolve(base, config.dataDir || 'data/danbooru'),
+    excluded, logger, allowedRatings, { cache });
   ctx.on?.('dispose', () => cache.clear());
 
-  ctx.set?.('danbooru', createService(excluded, allowedRatings, enableBrowse, cache));
-
-  if (allowedRatings.length && pushRows.length) {
-    startDailyPush(ctx, pushRows, path.resolve(base, config.dataDir || 'data/danbooru'),
-      excluded, logger, allowedRatings);
-  }
+  ctx.set?.('danbooru', createService(ctx, excluded, allowedRatings, enableBrowse, cache));
 
   const permitted = session => {
     if (!session?.userId || session.event?.user?.isBot || session.userId === session.selfId) return false;
-    if (session.isDirect) return !allowed.size || allowed.has('*') || allowed.has(session.userId);
-    return config.groupChat !== false;
+    return session.isDirect ? (allowAllDirect || allowed.has(session.userId)) : config.groupChat !== false;
   };
   const scope = ctx.intersect ? ctx.intersect(permitted) : ctx;
-  const commandOptions = { excludedTags, allowedRatings, enableBrowse, cache };
+  const commandOptions = { excluded, allowedRatings, enableBrowse, cache };
+  const guardAction = fn => (argv, ...args) => (permitted(argv.session) ? fn(argv, ...args) : undefined);
 
   const root = scope.command?.('danbooru [tags:text]', 'Danbooru 随机抽图与图库浏览', {
     strictOptions: true, captureQuote: false,
@@ -101,31 +106,30 @@ exports.apply = (ctx, config = {}) => {
 
   root.alias('anime', '/anime', '/danbooru')
     .usage('随机抽取 Danbooru 插画或浏览公开图库。\n示例：/danbooru hatsune_miku -snow、/danbooru search 初音、/danbooru posts scenery --page 2')
-    .action((argv, tags = '') => {
-      if (!permitted(argv.session)) return;
-      return handleDraw(argv.session, logger, tags, commandOptions);
-    });
+    .action(guardAction((argv, tags = '') => handleDraw(argv.session, logger, tags, commandOptions)));
 
-  root.subcommand('.search [keyword:text]', '按关键词查找可用标签', { captureQuote: false })
+  const commands = [root];
+  const searchCmd = root.subcommand('.search [keyword:text]', '按关键词查找可用标签', {
+    strictOptions: true, captureQuote: false,
+  })
     .alias('/danbooru.search')
-    .action((argv, keyword = '') => {
-      if (!permitted(argv.session)) return;
-      return handleSearch(argv.session, logger, keyword, commandOptions);
-    });
+    .action(guardAction((argv, keyword = '') => handleSearch(argv.session, logger, keyword, commandOptions)));
+  commands.push(searchCmd);
 
   if (enableBrowse) {
     for (const spec of browseCommands.values()) {
       const def = spec.usage ? `.${spec.name} [query:text]` : `.${spec.name}`;
       const sub = root.subcommand(def, spec.description, { strictOptions: true, captureQuote: false })
         .alias('/danbooru.' + spec.name);
-      if (spec.paged) sub.option('page', '-p <page:number> 指定页码（1–1000）');
-      sub.action((argv, query = '') => {
-        if (!permitted(argv.session)) return;
-        return handleBrowse(argv.session, logger, spec.name, query, {
-          ...commandOptions,
-          page: argv.options?.page,
-        });
-      });
+      // Register only --page so negative tags like -pink_hair do not collide with short -p.
+      if (spec.paged) sub.option('page', '--page <page:number> 指定页码（1–1000，也支持 -p）');
+      sub.action(guardAction((argv, query = '') => handleBrowse(argv.session, logger, spec.name, query, {
+        ...commandOptions,
+        page: argv.options?.page,
+      })));
+      commands.push(sub);
     }
   }
+
+  for (const cmd of commands) ctx.effect(() => preserveNegativeTags(cmd));
 };
