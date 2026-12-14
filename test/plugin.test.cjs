@@ -1,4 +1,7 @@
 'use strict';
+const media = require('./fixtures/media.json');
+const jpeg = Buffer.from(media.jpeg, 'base64');
+const png = Buffer.from(media.png, 'base64');
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -15,7 +18,12 @@ async function setup(t, config = {}, { platform = 'onebot', prefix = ['', '/'], 
   class TestBot extends Bot {
     async start() { this.online(); }
     async stop() {}
-    async sendMessage(_channel, content) { sent.push(h.normalize(content).join('')); return ['reply']; }
+    async sendMessage(_channel, content) {
+      // Koishi 4.18.0 also passes empty middleware results to the adapter.
+      const message = h.normalize(content).join('');
+      if (message) sent.push(message);
+      return ['reply'];
+    }
   }
   let bot;
   const botFork = app.plugin(ctx => { bot = new TestBot(ctx, {}, platform); bot.user = { id: 'bot' }; });
@@ -43,10 +51,167 @@ async function setup(t, config = {}, { platform = 'onebot', prefix = ['', '/'], 
   return { app, root, draw, sent, send };
 }
 
+function attachTestUsers(ctx) {
+  // Koishi only runs its command permission checks when a user record is attached.
+  ctx.on('attach', session => {
+    session.user = { authority: session.userId === 'admin' ? 3 : 1, permissions: [], locales: ['zh-CN'], $update() {} };
+  });
+}
+
+test('dot, space and alias invocations honor the same Koishi subcommand permissions', async t => {
+  const { app, send, sent } = await setup(t, {}, { beforePlugin: attachTestUsers });
+  const requests = [];
+  t.mock.method(globalThis, 'fetch', async input => {
+    requests.push(new URL(input).pathname);
+    return Response.json([]);
+  });
+  for (const [name, endpoint] of [['posts', '/posts.json'], ['search', '/autocomplete.json']]) {
+    app.$commander.get('danbooru.' + name).config.permissions = ['authority:3'];
+    for (const prefix of ['/danbooru.', '/danbooru ', '/anime.', '/anime ']) {
+      const input = prefix + name + ' scenery';
+      await send('alice', input);
+      assert.deepEqual(sent.splice(0), ['权限不足。'], input);
+      assert.deepEqual(requests, [], input);
+    }
+    await send('admin', '/danbooru ' + name + ' scenery');
+    assert.deepEqual(requests.splice(0), [endpoint]);
+    sent.length = 0;
+  }
+});
+
+test('Koishi checks the page option before any lookup for each supported flag position', async t => {
+  const { app, send, sent } = await setup(t, {}, { beforePlugin: attachTestUsers });
+  app.$commander.get('danbooru.posts')._options.page.permissions = ['authority:3'];
+  const pages = [];
+  t.mock.method(globalThis, 'fetch', async input => {
+    pages.push(new URL(input).searchParams.get('page'));
+    return Response.json([]);
+  });
+  for (const command of ['/danbooru.posts', '/danbooru posts']) {
+    for (const args of ['--page 2 scenery', 'scenery --page 2', '-p 2 scenery', 'scenery -p 2', 'scenery --page=2']) {
+      const input = command + ' ' + args;
+      await send('alice', input);
+      assert.deepEqual(sent.splice(0), ['权限不足。'], input);
+      assert.deepEqual(pages, [], input);
+    }
+  }
+  // A quoted search string must not turn into a page option after the permission check.
+  await send('alice', '/danbooru.posts "scenery --page 2"');
+  assert.match(sent.pop(), /用法/);
+  assert.deepEqual(pages, []);
+  await send('alice', '/danbooru.posts scenery');
+  await send('admin', '/danbooru posts scenery -p 2');
+  assert.deepEqual(pages, ['1', '2']);
+});
+
+test('custom prefixes, negative tags and duplicate pagination use the same parser', async t => {
+  const { send, sent } = await setup(t, {}, { prefix: ['!'] });
+  const queries = [];
+  t.mock.method(globalThis, 'fetch', async url => {
+    const params = new URL(url).searchParams;
+    queries.push([params.get('tags'), params.get('page')]);
+    return Response.json([]);
+  });
+  for (const command of ['!anime posts', '!danbooru.posts']) {
+    await send('alice', command + ' -pink_hair --page=3');
+    await send('alice', command + ' --page 2 --page 3');
+    assert.match(sent.at(-1), /用法/);
+  }
+  assert.deepEqual(queries, [['-rating:e -pink_hair', '3'], ['-rating:e -pink_hair', '3']]);
+});
+
+test('an existing anime command keeps working alongside the Danbooru command and service', async t => {
+  const { app, draw, send, sent } = await setup(t, {}, {
+    beforePlugin(ctx) { ctx.command('anime').action(() => 'existing anime'); },
+  });
+  assert.ifError(draw.runtime.error);
+  assert.ok(draw.isActive);
+  assert.ok(app.danbooru);
+  const request = t.mock.method(globalThis, 'fetch', assert.fail);
+  await send('alice', '/anime');
+  await send('alice', '/danbooru help');
+  assert.equal(sent[0], 'existing anime');
+  assert.match(sent[1], /图库命令/);
+  assert.doesNotMatch(sent[1], /\/anime/);
+  assert.equal(request.mock.callCount(), 0);
+});
+
+test('reloading with ratings disabled cancels the old download without sending an image, caption or error', async t => {
+  const { app, draw, send, sent } = await setup(t);
+  const file = 'https://cdn.donmai.us/original/late.jpg';
+  let release, started;
+  const downloading = new Promise(resolve => { started = resolve; });
+  const network = t.mock.method(globalThis, 'fetch', async (url, { signal }) => {
+    if (url !== file) return Response.json({ id: 42, rating: 'g', tag_string: 'sky', file_url: file });
+    started(signal);
+    // Simulate a transport which still completes after the caller aborts.
+    return new Promise(resolve => { release = resolve; });
+  });
+  const command = send('alice', '/danbooru post 42');
+  const signal = await Promise.race([downloading, command.then(() => assert.fail('download never started'))]);
+  await draw.dispose();
+  app.plugin(plugin, { ratings: [] });
+  await app.lifecycle.flush();
+  assert.deepEqual(app.danbooru.config.ratings, []);
+  assert.equal(signal.aborted, true);
+  release(new Response(jpeg));
+  await command;
+  assert.deepEqual(sent, []);
+  assert.equal(network.mock.callCount(), 2);
+  await send('alice', '/danbooru.post 42');
+  assert.match(sent.at(-1), /暂停展示作品/);
+});
+
+test('autocomplete suggests executable tags and getPost honors the same visibility as info', async t => {
+  const { app, send, sent } = await setup(t);
+  const network = t.mock.method(globalThis, 'fetch', async url => {
+    if (new URL(url).pathname === '/autocomplete.json') {
+      return Response.json(['Help', 'POST', 'ai_generated', 'ai-assisted', 'sky', 'Sky'].map(value => ({ value })));
+    }
+    return Response.json({ id: 42, rating: 'g', tag_string: 'sky' });
+  });
+  assert.equal(await app.danbooru.searchTags('sky'), '发送任一命令即可按标签抽图\n/danbooru sky');
+  assert.match(await app.danbooru.random(['ai_generated']), /已被排除/);
+  assert.equal(network.mock.callCount(), 1);
+  assert.equal(await app.danbooru.getPost(42), undefined);
+  await send('alice', '/anime info 42');
+  assert.match(sent[0], /匿名不可见/);
+});
+
+test('optional Koishi HTTP settings reach API and CDN requests without bypassing stream limits or status checks', async t => {
+  const { app } = await setup(t, {}, {
+    beforePlugin(ctx) {
+      ctx.plugin(require('@koishijs/plugin-http').default, { headers: { 'X-Test-Transport': 'koishi' } });
+    },
+  });
+  const requests = [];
+  let cancelled = false;
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    requests.push([new URL(url).hostname, options.headers.get('X-Test-Transport'), options.redirect]);
+    if (new URL(url).hostname === 'cdn.donmai.us') {
+      return new Response(new ReadableStream({ cancel() { cancelled = true; } }), {
+        headers: { 'Content-Length': '5000001' },
+      });
+    }
+    if (new URL(url).pathname === '/posts/42.json') {
+      return Response.json({ id: 42, rating: 'g', tag_string: 'sky', file_url: 'https://cdn.donmai.us/original/art.jpg' });
+    }
+    return new Response(null, { status: 429 });
+  });
+  assert.match(await app.danbooru.browse('post 42'), /没有可发送/);
+  assert.equal(cancelled, true);
+  await assert.rejects(app.danbooru.getPost(43), err => err.cause?.status === 429);
+  await assert.rejects(app.danbooru.searchTags('sky'), err => err.cause?.status === 429);
+  assert.deepEqual(requests, [
+    ['danbooru.donmai.us', 'koishi', 'error'],
+    ['cdn.donmai.us', 'koishi', 'error'],
+    ['danbooru.donmai.us', 'koishi', 'error'],
+  ]);
+});
+
 test('works across platforms via standard Koishi commands and honors user/group access controls', async t => {
   const { send, sent } = await setup(t, { allowedUsers: ['alice'], groupChat: true, excludedTags: [] }, { platform: 'discord' });
   const imageUrl = 'https://cdn.donmai.us/original/00/00/art.png';
-  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/1qoAAAAASUVORK5CYII=', 'base64');
   let metadataRequests = 0, imageRequests = 0;
   const request = t.mock.method(globalThis, 'fetch', async url => {
     if (url === imageUrl) {
@@ -56,7 +221,7 @@ test('works across platforms via standard Koishi commands and honors user/group 
     assert.equal(new URL(url).searchParams.get('tags'), '-rating:e');
     if (++metadataRequests === 1) throw new TypeError('fetch failed', { cause: Object.assign(Error('connection reset'), { code: 'ECONNRESET' }) });
     return Response.json({ id: 100, rating: 's', created_at: '2026-01-01T00:00:00Z',
-      file_url: imageUrl, tag_string_artist: '插画师', pixiv_id: 1234567 });
+      file_url: imageUrl, tag_string: 'sky', tag_string_artist: '插画师', pixiv_id: 1234567 });
   });
   await send('outsider', '/danbooru search 初音');
   await send('outsider', '/danbooru.posts scenery');
@@ -78,8 +243,7 @@ test('works across platforms via standard Koishi commands and honors user/group 
 test('default config works out of the box and groupChat: false restricts to direct messages', async t => {
   const { send, sent } = await setup(t, { groupChat: false }, { platform: 'qq', prefix: undefined });
   const imageUrl = 'https://cdn.donmai.us/original/art.jpg';
-  const image = Buffer.alloc(40);
-  image.set([0xff, 0xd8, 0xff]);
+  const image = jpeg;
   t.mock.method(globalThis, 'fetch', async url => {
     if (url === imageUrl) return new Response(image);
     return Response.json({ id: 55, rating: 'g', tag_string: 'scenery', file_url: imageUrl });
@@ -93,8 +257,7 @@ test('default config works out of the box and groupChat: false restricts to dire
 test('tag search skips excluded tags, supports both dot and space subcommands, and escapes output only in command layer', async t => {
   const { app, send, sent } = await setup(t, {});
   const imageUrl = 'https://cdn.donmai.us/original/art.jpg';
-  const image = Buffer.alloc(40);
-  image.set([0xff, 0xd8, 0xff]);
+  const image = jpeg;
   const urls = [];
   t.mock.method(globalThis, 'fetch', async url => {
     urls.push(new URL(url));
@@ -136,8 +299,7 @@ test('default draws exclude all five configured subjects and allow scenery and a
   const { send, sent } = await setup(t);
   const candidates = ['male_focus', 'yaoi', 'furry', 'monster_girl', 'monster_boy', '1girl animal_ears', 'scenery no_humans'];
   const downloads = [];
-  const image = Buffer.alloc(40);
-  image.set([0xff, 0xd8, 0xff]);
+  const image = jpeg;
   let id = 0;
   t.mock.method(globalThis, 'fetch', async url => {
     const { hostname, pathname, searchParams } = new URL(url);
@@ -150,7 +312,7 @@ test('default draws exclude all five configured subjects and allow scenery and a
     return Response.json({ id, rating: 'g', tag_string, file_url: 'https://cdn.donmai.us/original/' + id + '.jpg' });
   });
   await send('alice', '/danbooru');
-  assert.match(sent.at(-1), /暂时不可用/);
+  assert.match(sent.at(-1), /没抽到符合/);
   await send('alice', '/danbooru');
   assert.equal(sent.at(-1), 'Danbooru 图号 6');
   await send('alice', '/danbooru');
@@ -161,8 +323,7 @@ test('default draws exclude all five configured subjects and allow scenery and a
 test('enforces command and configured exclusions before downloading media', async t => {
   const { send, sent } = await setup(t, { excludedTags: ['Comic', 'monochrome', 'watermark'] });
   const imageUrl = 'https://cdn.donmai.us/original/art.jpg';
-  const image = Buffer.alloc(40);
-  image.set([0xff, 0xd8, 0xff]);
+  const image = jpeg;
   const queries = [];
   let downloads = 0;
   let candidates = [];
@@ -228,7 +389,7 @@ test('reports invalid input, empty searches, filtered draws and rate limits sepa
 test('skips explicit, AI-tagged and foreign media before reporting failure', async t => {
   const { send, sent } = await setup(t, { excludedTags: [] });
   const request = t.mock.method(globalThis, 'fetch', async () => new Response(null, { status: 429 }));
-  const art = { id: 100, rating: 'g', created_at: '2015-01-01T00:00:00Z', file_url: 'https://cdn.donmai.us/original/art.png' };
+  const art = { id: 100, rating: 'g', tag_string: 'sky', created_at: '2015-01-01T00:00:00Z', file_url: 'https://cdn.donmai.us/original/art.png' };
   request.mock.mockImplementationOnce(async () => Response.json({ ...art, rating: 'e' }), 0);
   request.mock.mockImplementationOnce(async () => Response.json({ ...art, tag_string: 'ai-assisted' }), 1);
   request.mock.mockImplementationOnce(async () => Response.json({ ...art, file_url: 'https://example.test/art.png' }), 2);
@@ -236,14 +397,13 @@ test('skips explicit, AI-tagged and foreign media before reporting failure', asy
   await send('alice', '/danbooru');
   assert.equal(request.mock.callCount(), 4);
   assert.ok(request.mock.calls.every(call => call.arguments[0].startsWith('https://danbooru.donmai.us/posts/random.json?')));
-  assert.deepEqual(sent, ['二次元图库暂时不可用，请稍后再抽。', '图库查询过于频繁，请稍后再试。']);
+  assert.deepEqual(sent, ['没抽到符合条件的可发送插画，请再试一次。', '图库查询过于频繁，请稍后再试。']);
 });
 
 test('plugin exposes danbooru Koishi service to consumers and disposes it cleanly', async t => {
   const { app, draw, send, sent } = await setup(t, { ratings: ['g'], excludedTags: ['furry'] });
   const file = 'https://cdn.donmai.us/original/art.jpg';
-  const bytes = Buffer.alloc(40);
-  bytes.set([0xff, 0xd8, 0xff]);
+  const bytes = jpeg;
   const post = { id: 42, rating: 'g', tag_string: 'hatsune_miku', tag_string_artist: 'artist', file_url: file };
   t.mock.method(globalThis, 'fetch', async input => {
     if (input === file) return new Response(bytes);
@@ -309,8 +469,7 @@ test('standard Koishi subcommands support both dot and space invocation, paging 
   assert.ok(app.$commander.get('danbooru.posts'));
   assert.ok(app.$commander.get('danbooru.post'));
   const file = 'https://cdn.donmai.us/original/art.jpg';
-  const bytes = Buffer.alloc(40);
-  bytes.set([0xff, 0xd8, 0xff]);
+  const bytes = jpeg;
   const post = { id: 42, file_url: file, rating: 'e', tag_string: 'scenery', tag_string_artist: '<at id="bot"/>' };
   const pages = [];
   t.mock.method(globalThis, 'fetch', async url => {
@@ -326,24 +485,23 @@ test('standard Koishi subcommands support both dot and space invocation, paging 
   });
   await send('alice', '/danbooru info 42');
   assert.match(sent[0], /&lt;at/);
-  await send('alice', '/danbooru.tags snow');
-  assert.match(sent[1], /过于频繁/);
   await send('alice', '/danbooru.post 42');
-  assert.equal(h.parse(sent[2])[0].type, 'img');
-  assert.match(sent[3], /Danbooru 图号 42/);
+  assert.equal(h.parse(sent[1])[0].type, 'img');
+  assert.match(sent[2], /Danbooru 图号 42/);
   await send('alice', '/danbooru.posts -p 3 scenery');
   await send('alice', '/danbooru posts scenery --page 2');
   assert.deepEqual(pages, [
     { page: '3', tags: 'rating:e scenery' },
     { page: '2', tags: 'rating:e scenery' },
   ]);
+  await send('alice', '/danbooru.tags snow');
+  assert.match(sent.at(-1), /过于频繁/);
 });
 
 test('rating selection filters rankings, direct post access and random draws before download', async t => {
   const { send, sent } = await setup(t, { ratings: ['e'] });
   const file = 'https://cdn.donmai.us/original/art.jpg';
-  const image = Buffer.alloc(40);
-  image.set([0xff, 0xd8, 0xff]);
+  const image = jpeg;
   const posts = ['g', 'e', 'e'].map((rating, i) => ({
     id: i + 1, rating, tag_string: i === 1 ? 'snow furry' : 'snow', file_url: file,
   }));
@@ -398,8 +556,7 @@ test('duplicate draw tags deduplicate and missing large_file_url falls back to f
   const { send, sent } = await setup(t, { excludedTags: ['furry'] });
   const large = 'https://cdn.donmai.us/sample/sample-art.jpg';
   const original = 'https://cdn.donmai.us/original/art.jpg';
-  const image = Buffer.alloc(40);
-  image.set([0xff, 0xd8, 0xff]);
+  const image = jpeg;
   const queries = [];
   t.mock.method(globalThis, 'fetch', async input => {
     if (input === large) return new Response(null, { status: 404 });
@@ -423,8 +580,7 @@ function installHelp(ctx) {
 async function checkCommandOptions(t, order) {
   const { app, send, sent } = await setup(t, { excludedTags: [] }, { beforePlugin: order === 'before' ? installHelp : undefined });
   const imageUrl = 'https://cdn.donmai.us/original/art.jpg';
-  const image = Buffer.alloc(40);
-  image.set([0xff, 0xd8, 0xff]);
+  const image = jpeg;
   const calls = [];
   t.mock.method(globalThis, 'fetch', async input => {
     if (input === imageUrl) return new Response(image);
@@ -438,7 +594,10 @@ async function checkCommandOptions(t, order) {
   await app.lifecycle.flush();
   await send('alice', '/danbooru --help');
   await send('alice', '/danbooru.posts -h');
-  assert.deepEqual(sent, ['HELP danbooru', 'HELP danbooru.posts']);
+  await send('alice', '/danbooru posts --help');
+  await send('alice', '/anime search -h');
+  assert.deepEqual(sent, ['HELP danbooru', 'HELP danbooru.posts', 'HELP danbooru.posts', 'HELP danbooru.search']);
+  assert.deepEqual(calls, []);
 
   await send('alice', '/danbooru -hatsune_miku -pink_hair');
   await send('alice', '/danbooru.posts -pink_hair');
@@ -465,3 +624,29 @@ for (const order of ['before', 'after']) {
   test('negative tags, help and page flags coexist with help loaded ' + order + ' Danbooru',
     t => checkCommandOptions(t, order));
 }
+
+test('group replies use the active prefix for follow-up commands without rewriting gallery text', async t => {
+  const { app, send, sent } = await setup(t, {}, { prefix: ['!'] });
+  const { post } = require('./fixtures/gallery.json');
+  t.mock.method(globalThis, 'fetch', async url => {
+    const { pathname } = new URL(url);
+    if (pathname === '/autocomplete.json') return Response.json([{ value: 'sky' }]);
+    if (pathname === '/posts.json') return Response.json(Array(8).fill(post));
+    if (pathname === '/posts/42.json') return Response.json({ ...post, parent_id: 7, source: 'source /danbooru' });
+    assert.fail(pathname);
+  });
+  await send('alice', '!anime search sky', false);
+  assert.ok(sent.pop().endsWith('!danbooru sky'));
+  assert.ok((await app.danbooru.searchTags('sky')).endsWith('/danbooru sky'));
+  await send('alice', '!danbooru posts sky', false);
+  const listing = sent.pop();
+  assert.match(listing, /1\. !danbooru post 42/);
+  const next = listing.split('继续浏览 ')[1];
+  assert.equal(next, '!danbooru posts sky --page 2');
+  await send('alice', next, false);
+  assert.match(sent.pop(), /第 2 页/);
+  await send('alice', '!danbooru info 42', false);
+  assert.match(sent.pop(), /source \/danbooru\n父图 !danbooru info 7/);
+  await send('alice', '!danbooru sky invalid tags', false);
+  assert.match(sent.pop(), /!danbooru search 初音/);
+});

@@ -5,6 +5,10 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const plugin = require('..');
+const { startDailyPush } = require('../daily.cjs');
+const media = require('./fixtures/media.json');
+const jpeg = Buffer.from(media.jpeg, 'base64');
+const png = Buffer.from(media.png, 'base64');
 
 function setup(t, settings = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'danbooru-daily-'));
@@ -12,13 +16,22 @@ function setup(t, settings = {}) {
   let now = Date.parse('2026-12-07T09:29:59+08:00');
   t.mock.method(Date, 'now', () => now);
   const posts = [], charts = [], messages = [], uploads = [], warnings = [], downloads = [];
-  const image = Buffer.alloc(40);
-  image.set([0xff, 0xd8, 0xff]);
+  const images = new Map();
+  const fileBodies = [], messageBodies = [];
+  // Delivery failures are caught by the scheduler. Check the recorded calls here.
+  t.after(() => {
+    for (const data of fileBodies) assert.equal(data.srv_send_msg, false);
+    for (const data of messageBodies) {
+      assert.equal(data.msg_type, 7);
+      assert.deepEqual(data.media, { file_info: 'stored' });
+      assert.ok(!('msg_id' in data) && !('event_id' in data));
+    }
+  });
   t.mock.method(globalThis, 'fetch', async input => {
     const url = new URL(input);
     if (url.hostname === 'cdn.donmai.us') {
       downloads.push(url.pathname);
-      return new Response(image);
+      return new Response(images.get(url.href));
     }
     assert.equal(url.pathname, '/explore/posts/popular.json');
     assert.equal(url.searchParams.get('scale'), 'day');
@@ -31,33 +44,42 @@ function setup(t, settings = {}) {
     session: event => ({ event, bot, channelId: event.channel.id }),
     internal: {
       async sendFileGuild(id, data) {
-        assert.equal(data.srv_send_msg, false);
+        fileBodies.push(data);
         uploads.push([id, data.file_name]);
         return { file_info: 'stored' };
       },
       async sendMessage(id, data) {
-        assert.equal(data.msg_type, 7);
-        assert.deepEqual(data.media, { file_info: 'stored' });
-        assert.ok(!('msg_id' in data) && !('event_id' in data));
+        messageBodies.push(data);
         messages.push([id, data.content]);
         return { id: 'sent' };
       },
     },
   };
-  function load(options = {}) {
-    const events = {};
+  function load(options = {}, deliverer) {
+    const events = {}, listeners = {};
     const config = plugin.Config({ dailyPush: [{ groupId: group, time: '09:30', count: 3 }], ...settings, ...options });
-    plugin.apply({ baseDir: root, bots: [bot], filter: () => true, set(name, service) { events[name] = service; },
+    const ctx = { baseDir: root, bots: [bot], filter: () => true, set(name, service) { events[name] = service; },
       logger: () => ({ info() {}, warn: message => warnings.push(message) }),
-      on: (event, fn) => { events[event] = fn; }, setTimeout: fn => { events.start = fn; }, setInterval: fn => { events.tick = fn; },
-    }, config);
+      on(event, fn) {
+        (listeners[event] ??= []).push(fn);
+        events[event] ??= (...args) => Promise.all(listeners[event].map(listener => listener(...args)));
+      },
+      setTimeout: fn => { events.start = fn; }, setInterval: fn => { events.tick = fn; },
+    };
+    if (deliverer) {
+      startDailyPush(ctx, config.dailyPush, path.join(root, config.dataDir), new Set(config.excludedTags),
+        ctx.logger(), config.ratings, { deliverer });
+    } else plugin.apply(ctx, config);
     events.ready?.();
     return events;
   }
-  function add(id, extra = {}) {
-    posts.push({ id, rating: 'g', tag_string: 'scenery', file_url: 'https://cdn.donmai.us/original/' + id + '.jpg', ...extra });
+  function add(id, extra = {}, image = jpeg) {
+    const file_url = 'https://cdn.donmai.us/original/' + id + (image === png ? '.png' : '.jpg');
+    images.set(file_url, image);
+    posts.push({ id, rating: 'g', tag_string: 'scenery', file_url, ...extra });
   }
   return { root, load, add, charts, uploads, downloads, messages, warnings, bot, group,
+    dayDir: path.join(root, 'data/danbooru/daily', group, '2026-12-07'),
     at: time => { now = Date.parse(time); } };
 }
 
@@ -120,7 +142,118 @@ test('lost QQ receipts consume one slot and a restart resumes the remainder with
   assert.deepEqual(s.charts, ['2026-06-06', '2026-06-06']);
 });
 
-test('confirmed QQ rejection backs off exponentially, can be retried, and dispose prevents late message', async t => {
+test('a shared post id across two charts still checks each chart’s current rating', async t => {
+  const s = setup(t, { dailyPush: [
+    { groupId: 'morning', time: '09:30', count: 1 },
+    { groupId: 'evening', time: '20:00', count: 1 },
+  ] });
+  s.add(1);
+  s.at('2026-12-07T20:00:00+08:00');
+  const fetch = globalThis.fetch;
+  t.mock.method(globalThis, 'fetch', async url => {
+    const response = await fetch(url);
+    if (new URL(url).searchParams.get('date') !== '2026-12-06') return response;
+    const [post] = await response.json();
+    return Response.json([{ ...post, rating: 'e' }]);
+  });
+  await s.load().start();
+  assert.deepEqual(s.charts.sort(), ['2026-12-05', '2026-12-06']);
+  assert.deepEqual(s.uploads, [['morning', 'danbooru-1.jpg']]);
+  assert.deepEqual(s.warnings, []);
+});
+
+test('pending QQ audit consumes a slot even with a nonzero response code', async t => {
+  const s = setup(t, { dailyPush: [{ groupId: 'group-openid', time: '09:30', count: 1 }] });
+  s.add(1);
+  s.at('2026-12-07T09:30:00+08:00');
+  const send = t.mock.method(s.bot.internal, 'sendMessage', async () => ({
+    code: 400001, data: { message_audit: { audit_id: 'pending' } },
+  }));
+  const app = s.load();
+  await app.start();
+  assert.match(s.warnings[0], /未确认送达/);
+  assert.equal(fs.readFileSync(path.join(s.dayDir, '1.json'), 'utf8'), '1');
+  await app.dispose();
+  await s.load().start();
+  assert.equal(send.mock.callCount(), 1);
+  assert.equal(fs.readFileSync(path.join(s.dayDir, 'done'), 'utf8'), '1');
+});
+
+test('a hot reload waits for an in-flight submission and retries after a confirmed rejection', { timeout: 3000 }, async t => {
+  const s = setup(t, { dailyPush: [{ groupId: 'group-openid', time: '09:30', count: 1 }] });
+  s.add(1);
+  s.at('2026-12-07T09:30:00+08:00');
+  let submit, reply;
+  const started = new Promise(resolve => { submit = resolve; });
+  const pending = new Promise(resolve => { reply = resolve; });
+  const send = t.mock.method(s.bot.internal, 'sendMessage');
+  send.mock.mockImplementationOnce(() => { submit(); return pending; });
+  const old = s.load();
+  const submitting = old.start();
+  await started;
+  await old.dispose();
+  const fresh = s.load();
+  try {
+    await fresh.start();
+    assert.deepEqual(fs.readdirSync(s.dayDir), ['1.json']);
+    assert.equal(send.mock.callCount(), 1);
+  } finally {
+    reply({ code: 400001 });
+    await submitting;
+  }
+  assert.deepEqual(fs.readdirSync(s.dayDir), []);
+  s.at('2026-12-07T09:40:00+08:00');
+  await fresh.tick();
+  await fresh.dispose();
+  await s.load().start();
+  assert.equal(send.mock.callCount(), 2);
+  assert.equal(s.messages.length, 1);
+  assert.equal(fs.readFileSync(path.join(s.dayDir, '1.json'), 'utf8'), '1');
+  assert.equal(fs.readFileSync(path.join(s.dayDir, 'done'), 'utf8'), '1');
+});
+
+test('legacy slots and expired reservations count as used without resending after a crash', async t => {
+  const s = setup(t);
+  for (const id of [1, 2, 3]) s.add(id);
+  s.at('2026-12-07T09:30:00+08:00');
+  fs.mkdirSync(s.dayDir, { recursive: true });
+  fs.writeFileSync(path.join(s.dayDir, '1.json'), '1');
+  fs.writeFileSync(path.join(s.dayDir, '2.json'), JSON.stringify({ id: 2, pendingUntil: Date.now() + 60_000 }));
+  const app = s.load();
+  await app.start();
+  assert.deepEqual(s.charts, []);
+  s.at('2026-12-07T09:32:00+08:00');
+  await app.tick();
+  assert.deepEqual(s.uploads, [[s.group, 'danbooru-3.jpg']]);
+  assert.equal(s.messages.length, 1);
+  assert.equal(fs.readFileSync(path.join(s.dayDir, 'done'), 'utf8'), '3');
+});
+
+test('an existing done marker stops a restarted schedule before fetching the chart', async t => {
+  const s = setup(t);
+  s.add(1);
+  s.at('2026-12-07T09:30:00+08:00');
+  fs.mkdirSync(s.dayDir, { recursive: true });
+  fs.writeFileSync(path.join(s.dayDir, 'done'), '0');
+  await s.load().start();
+  assert.deepEqual(s.charts, []);
+  assert.deepEqual(s.warnings, []);
+  assert.deepEqual(fs.readdirSync(s.dayDir), ['done']);
+});
+
+test('malformed slot records prevent delivery and do not mark the day complete', async t => {
+  const s = setup(t);
+  s.add(1);
+  s.at('2026-12-07T09:30:00+08:00');
+  fs.mkdirSync(s.dayDir, { recursive: true });
+  fs.writeFileSync(path.join(s.dayDir, '1.json'), '{"id":1}');
+  await s.load().start();
+  assert.match(s.warnings[0], /投放记录文件损坏.*1\.json/);
+  assert.deepEqual(s.charts, []);
+  assert.deepEqual(fs.readdirSync(s.dayDir), ['1.json']);
+});
+
+test('confirmed QQ rejection backs off exponentially even across bot reconnects', async t => {
   const s = setup(t, { dailyPush: [{ groupId: 'group', time: '09:30', count: 1 }] });
   s.add(1);
   s.at('2026-12-07T09:30:00+08:00');
@@ -130,6 +263,7 @@ test('confirmed QQ rejection backs off exponentially, can be retried, and dispos
   await app.start();
   assert.match(s.warnings[0], /400001/);
   // Still inside initial 5m backoff.
+  await app['bot-status-updated'](s.bot);
   await app.tick();
   assert.equal(s.uploads.length, 1);
   // After 5m, second rejection triggers 15m backoff.
@@ -139,17 +273,53 @@ test('confirmed QQ rejection backs off exponentially, can be retried, and dispos
   // At +6m (09:42) still backed off (needs +15m until 09:51).
   s.bot.internal.sendMessage = send;
   s.at('2026-12-07T09:42:00+08:00');
+  await app['bot-status-updated'](s.bot);
   await app.tick();
   assert.equal(s.messages.length, 0);
   // After 15m backoff expires, delivery succeeds.
   s.at('2026-12-07T09:52:00+08:00');
   await app.tick();
   assert.equal(s.messages.length, 1);
-  s.at('2026-12-08T09:30:00+08:00');
-  s.bot.internal.sendFileGuild = async () => { app.dispose(); return { file_info: 'late' }; };
-  await app.tick();
-  assert.equal(s.messages.length, 1);
 });
+
+test('disposing during upload does not submit a message or reserve a slot', async t => {
+  const s = setup(t);
+  s.add(1);
+  s.at('2026-12-07T09:30:00+08:00');
+  const app = s.load();
+  const send = t.mock.method(s.bot.internal, 'sendMessage');
+  const upload = t.mock.method(s.bot.internal, 'sendFileGuild', async () => {
+    await app.dispose();
+    return { file_info: 'stored' };
+  });
+  await app.start();
+  assert.equal(upload.mock.callCount(), 1);
+  assert.equal(send.mock.callCount(), 0);
+  assert.deepEqual(s.warnings, []);
+  assert.deepEqual(fs.readdirSync(s.dayDir), []);
+});
+
+for (const host of ['danbooru.donmai.us', 'cdn.donmai.us']) {
+  test('disposing aborts the daily request to ' + host + ' without a retry warning', async t => {
+    const s = setup(t);
+    s.add(1);
+    s.at('2026-12-07T09:30:00+08:00');
+    const app = s.load();
+    const fetch = globalThis.fetch;
+    let signal;
+    t.mock.method(globalThis, 'fetch', async (url, options) => {
+      if (new URL(url).hostname === host) {
+        signal = options.signal;
+        await app.dispose();
+      }
+      return fetch(url, options);
+    });
+    await app.start();
+    assert.equal(signal?.aborted, true);
+    assert.deepEqual(s.uploads, []);
+    assert.deepEqual(s.warnings, []);
+  });
+}
 
 test('empty schedules stay idle and malformed times, counts and duplicate groups are rejected', t => {
   const s = setup(t);
@@ -172,10 +342,8 @@ test('hot-loading in an already running Koishi app sends the due chart to the se
   }
   let received;
   const delivery = new Promise(resolve => { received = resolve; });
-  const image = Buffer.alloc(40);
-  image.set([0xff, 0xd8, 0xff]);
   const file = 'https://cdn.donmai.us/original/a.jpg';
-  t.mock.method(globalThis, 'fetch', async url => url === file ? new Response(image) : Response.json([
+  t.mock.method(globalThis, 'fetch', async url => url === file ? new Response(jpeg) : Response.json([
     { id: 10, rating: 'g', tag_string: 'solo', file_url: file },
   ]));
   app.plugin(ctx => {
@@ -210,21 +378,30 @@ test('daily delivery applies the selected ratings and retains original ranks', a
   assert.equal(s.load({ ratings: [] }).tick, undefined);
 });
 
+test('daily uploads and captions share the plugin image settings', async t => {
+  const s = setup(t, { maxImageSize: 100, showArtist: false, showSource: false, showRating: true });
+  s.add(1, { file_size: jpeg.length });
+  s.add(2, { tag_string_artist: 'test_artist', pixiv_id: 123 }, png);
+  s.at('2026-12-07T09:30:00+08:00');
+  await s.load().start();
+  assert.deepEqual(s.downloads, ['/original/2.png']);
+  assert.deepEqual(s.uploads, [[s.group, 'danbooru-2.png']]);
+  assert.equal(s.messages.length, 1);
+  assert.match(s.messages[0][1], /日榜第 2 名.*图号 2.*分级 G/);
+  assert.doesNotMatch(s.messages[0][1], /画师|Pixiv/);
+});
+
 test('bot coming online wakes deferred delivery immediately and large images use chunked upload', async t => {
   const s = setup(t, { dailyPush: [{ groupId: 'group-openid', time: '09:30', count: 1 }] });
   s.add(1);
   s.at('2026-12-07T09:30:00+08:00');
   s.bot.status = 0; // Still connecting at startup.
-  let chunked = 0;
+  const chunked = [];
   s.bot.config = { uploadThreshold: 10 };
   s.bot.constructor = {
     MessageEncoder: class {
-      async chunkedUpload(type, name, bytes, sendNow) {
-        chunked++;
-        assert.equal(type, 1);
-        assert.equal(name, 'danbooru-1.jpg');
-        assert.equal(bytes.length, 40);
-        assert.equal(sendNow, false);
+      async chunkedUpload(...args) {
+        chunked.push(args);
         return { file_info: 'stored' };
       }
     },
@@ -235,8 +412,59 @@ test('bot coming online wakes deferred delivery immediately and large images use
   assert.match(s.warnings[0], /没有匹配到已上线/);
   s.bot.status = 1;
   await app['bot-status-updated'](s.bot);
-  assert.equal(chunked, 1);
+  assert.deepEqual(chunked, [[1, 'danbooru-1.jpg', jpeg, false]]);
   assert.equal(s.messages.length, 1);
+});
+
+test('an older QQ adapter skips large images without blocking subsequent candidates', async t => {
+  const s = setup(t, { dailyPush: [{ groupId: 'group-openid', time: '09:30', count: 1 }] });
+  s.add(1);
+  s.add(2, {}, png);
+  s.bot.config.uploadThreshold = 100;
+  s.bot.constructor = { MessageEncoder: class {} };
+  s.at('2026-12-07T09:30:00+08:00');
+  const app = s.load();
+  await app.start();
+  assert.match(s.warnings[0], /第 1 名.*分片上传/);
+  assert.deepEqual(s.uploads, [[s.group, 'danbooru-2.png']]);
+  assert.equal(s.messages.length, 1);
+  assert.match(s.messages[0][1], /日榜第 2 名/);
+  assert.equal(fs.readFileSync(path.join(s.dayDir, '1.json'), 'utf8'), '2');
+});
+
+test('a custom deliverer controls bot matching, opaque targets, skipped uploads and send receipts', async t => {
+  const s = setup(t, { dailyPush: [{ groupId: 'group-openid', botId: 'test', time: '09:30', count: 1 }] });
+  s.add(1);
+  s.add(2);
+  s.at('2026-12-07T09:30:00+08:00');
+  const target = Symbol('target'), media = Symbol('media');
+  let online = false;
+  const uploads = [], sent = [];
+  const app = s.load({}, {
+    matchesBot: (bot, row) => bot.platform === 'test' && row.botId === bot.selfId,
+    async resolveTarget() {
+      if (!online) throw Object.assign(Error('offline'), { offline: true });
+      return target;
+    },
+    async upload(destination, image, id) {
+      uploads.push([destination, image.id, id]);
+      if (id === 2) return media;
+    },
+    async send(...args) { sent.push(args); },
+  });
+  await app.start();
+  online = true;
+  await app['bot-status-updated'](s.bot);
+  assert.deepEqual(s.charts, []);
+  await app['bot-status-updated']({ platform: 'test', selfId: 'test', status: 1 });
+  assert.deepEqual(uploads, [[target, 1, 1], [target, 2, 2]]);
+  assert.equal(sent.length, 1);
+  const [destination, group, content, uploaded, rank] = sent[0];
+  assert.deepEqual([destination, group, uploaded, rank], [target, s.group, media, 2]);
+  assert.match(content, /日榜第 2 名/);
+  assert.match(s.warnings[1], /当前平台不支持此图片/);
+  assert.equal(fs.readFileSync(path.join(s.dayDir, '1.json'), 'utf8'), '2');
+  assert.deepEqual(s.messages, []);
 });
 
 test('shrinking count below already consumed slots writes the done marker without extra fetch', async t => {

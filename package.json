@@ -11,7 +11,8 @@
     "draw.cjs",
     "browse.cjs",
     "daily.cjs",
-    "state.cjs"
+    "state.cjs",
+    "src"
   ],
   "scripts": {
     "test": "node --test"
@@ -23,6 +24,7 @@
     "koishi": "^4.18.0"
   },
   "devDependencies": {
+    "@koishijs/plugin-http": "0.6.3",
     "koishi": "4.18.11"
   },
   "keywords": [
@@ -48,6 +50,9 @@
       "zh": "抽取 Danbooru 插画，浏览作品、画师、标签、图集与榜单，提供 danbooru 服务，支持 QQ 群日榜定时推送。"
     },
     "service": {
+      "optional": [
+        "http"
+      ],
       "implements": [
         "danbooru"
       ]
