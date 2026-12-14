@@ -12,7 +12,8 @@
     "browse.cjs",
     "daily.cjs",
     "state.cjs",
-    "src"
+    "src",
+    "docs"
   ],
   "scripts": {
     "test": "node --test",
