@@ -37,6 +37,7 @@ function startScheduler(ctx, rows, root, excludedTags, logger, allowedRatings, o
   const active = new Set(), finished = new Map(), retries = new Map(), rejectStreak = new Map();
   const schedule = rows.map(row => ({ ...row, offsetMs: parseTimeOffsetMs(row.time) }));
   let closed = false, ready = false, lastPrunedDay = '';
+  const isCurrent = day => !closed && beijingDay(Date.now()) === day;
 
   async function deliver(row, day, chart, loadPosts, loadImage) {
     const state = openDailyState(root, row.groupId, day);
@@ -46,13 +47,12 @@ function startScheduler(ctx, rows, root, excludedTags, logger, allowedRatings, o
       state.finish();
       return true;
     }
-    const current = () => !closed && beijingDay(Date.now()) === day;
     const target = await deliverer.resolveTarget(ctx, row);
-    if (!current()) return false;
+    if (!isCurrent(day)) return false;
     const posts = await loadPosts(chart);
     let imageError;
     for (const [index, post] of posts.entries()) {
-      if (!current()) return false;
+      if (!isCurrent(day)) return false;
       if (state.has(post?.id)) continue;
       let image;
       try { image = await loadImage(post); }
@@ -61,9 +61,9 @@ function startScheduler(ctx, rows, root, excludedTags, logger, allowedRatings, o
         if ((err.status ?? err.cause?.status) !== 403) imageError = err;
         continue;
       }
-      if (!image || !current()) continue;
+      if (!image || !isCurrent(day)) continue;
       const media = await deliverer.upload(target, image, post.id);
-      if (!current()) return false;
+      if (!isCurrent(day)) return false;
       const rank = index + 1;
       if (media == null) {
         const reason = deliverer.unsupportedMedia || '当前平台不支持此图片';
@@ -85,7 +85,7 @@ function startScheduler(ctx, rows, root, excludedTags, logger, allowedRatings, o
       }
       if (state.count >= row.count) break;
     }
-    if (!current()) return false;
+    if (!isCurrent(day)) return false;
     if (imageError && state.count < row.count) throw imageError;
     state.finish();
     logger.info(`群 ${row.groupId} 已处理 ${chart} 日榜，共使用 ${state.count}/${row.count} 个投放名额。`);
@@ -93,6 +93,7 @@ function startScheduler(ctx, rows, root, excludedTags, logger, allowedRatings, o
   }
 
   async function tick() {
+    if (closed) return;
     const now = Date.now(), day = beijingDay(now);
     if (day !== lastPrunedDay) {
       lastPrunedDay = day;
@@ -101,12 +102,13 @@ function startScheduler(ctx, rows, root, excludedTags, logger, allowedRatings, o
       if (retentionDays > 0) {
         const cutoff = beijingDay(now - retentionDays * dayMs);
         await Promise.all(schedule.map(row => pruneOldDailyDirs(root, row.groupId, day, cutoff)));
+        if (!isCurrent(day)) return;
       }
     }
     const dayStart = beijingDayStart(now);
     const due = schedule.filter(row => {
       const group = row.groupId;
-      return !closed && now >= dayStart + row.offsetMs && !active.has(group)
+      return now >= dayStart + row.offsetMs && !active.has(group)
         && finished.get(group) !== day && !(now < retries.get(group)?.at);
     });
     if (!due.length) return;
@@ -127,13 +129,17 @@ function startScheduler(ctx, rows, root, excludedTags, logger, allowedRatings, o
       const scheduledAt = dayStart + row.offsetMs;
       active.add(group);
       try {
-        if (await deliver(row, day, lastClosedChart(scheduledAt), loadPosts, loadImage)) {
+        const done = await deliver(row, day, lastClosedChart(scheduledAt), loadPosts, loadImage);
+        if (done && isCurrent(day)) {
           finished.set(group, day);
           rejectStreak.delete(group);
           retries.delete(group);
         }
       } catch (err) {
         if (closed && err.name === 'AbortError') return;
+        logger.warn(`群 ${group} 日榜投放：${err.message}`);
+        // A late receipt still settles its own slot, but retries belong to today's schedule.
+        if (!isCurrent(day)) return;
         let backoff = baseRetryMs;
         if (err.rejected === true) {
           const streak = (rejectStreak.get(group) || 0) + 1;
@@ -141,7 +147,6 @@ function startScheduler(ctx, rows, root, excludedTags, logger, allowedRatings, o
           backoff = Math.min(maxRejectRetryMs, baseRetryMs * (3 ** (streak - 1)));
         }
         retries.set(group, { at: Date.now() + backoff, offline: err.offline });
-        logger.warn(`群 ${group} 日榜投放：${err.message}`);
       } finally { active.delete(group); }
     }));
   }

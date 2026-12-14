@@ -282,6 +282,48 @@ test('confirmed QQ rejection backs off exponentially even across bot reconnects'
   assert.equal(s.messages.length, 1);
 });
 
+for (const failure of ['upload failure', 'confirmed rejection', 'unknown receipt']) {
+  test('a late ' + failure + ' settles the old day without delaying the next Beijing day', async t => {
+    const s = setup(t, { dailyPush: [{ groupId: 'group-openid', time: '00:00', count: 1 }] });
+    s.add(1);
+    s.at('2026-12-07T23:59:59+08:00');
+    const app = s.load();
+    const method = failure === 'upload failure' ? 'sendFileGuild' : 'sendMessage';
+    const request = t.mock.method(s.bot.internal, method);
+    request.mock.mockImplementationOnce(async () => {
+      // The midnight tick resets retries while the previous day's catch-up is in flight.
+      s.at('2026-12-08T00:00:00+08:00');
+      await app.tick();
+      if (failure === 'confirmed rejection') return { code: 400001 };
+      throw Error(failure);
+    });
+    await app.start();
+    assert.equal(s.messages.length, 0);
+    if (failure === 'unknown receipt') {
+      assert.equal(fs.readFileSync(path.join(s.dayDir, '1.json'), 'utf8'), '1');
+    } else {
+      assert.deepEqual(fs.readdirSync(s.dayDir), []);
+    }
+
+    s.at('2026-12-08T00:00:30+08:00');
+    if (failure === 'confirmed rejection') {
+      request.mock.mockImplementationOnce(async () => ({ code: 400001 }));
+    }
+    await app.tick();
+    assert.deepEqual(s.charts, ['2026-12-05', '2026-12-06']);
+    if (failure === 'confirmed rejection') {
+      // Today's first rejection starts a fresh five-minute backoff.
+      assert.equal(request.mock.callCount(), 2);
+      assert.equal(s.messages.length, 0);
+      s.at('2026-12-08T00:05:30+08:00');
+      await app.tick();
+    }
+    assert.equal(s.messages.length, 1);
+    const nextDay = path.join(s.dayDir, '..', '2026-12-08');
+    assert.equal(fs.readFileSync(path.join(nextDay, 'done'), 'utf8'), '1');
+  });
+}
+
 test('disposing during upload does not submit a message or reserve a slot', async t => {
   const s = setup(t);
   s.add(1);

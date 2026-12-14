@@ -38,15 +38,14 @@ async function setup(t, config = {}, { platform = 'onebot', prefix = ['', '/'], 
       channel: { id: direct ? user : 'group', type: direct ? 1 : 0 },
       guild: direct ? undefined : { id: 'group' }, message: { id, elements: h.parse(text) },
     });
-    await new Promise((resolve, reject) => {
+    return new Promise((resolve, reject) => {
       const timer = setTimeout(() => { dispose(); reject(Error('Koishi message middleware did not finish')); }, 2000);
       const dispose = app.on('middleware', received => {
         if (received.messageId !== id) return;
-        clearTimeout(timer); dispose(); resolve();
+        clearTimeout(timer); dispose(); resolve(received);
       });
       bot.dispatch(session);
     });
-    return session;
   };
   return { app, root, draw, sent, send };
 }
@@ -649,4 +648,45 @@ test('group replies use the active prefix for follow-up commands without rewriti
   assert.match(sent.pop(), /source \/danbooru\n父图 !danbooru info 7/);
   await send('alice', '!danbooru sky invalid tags', false);
   assert.match(sent.pop(), /!danbooru search 初音/);
+});
+
+test('mentions and Koishi help examples use the prefix configured for the current session', async t => {
+  const { app, send, sent } = await setup(t, {}, {
+    prefix: session => session.isDirect ? ['?'] : ['!', '#'],
+  });
+  const usage = app.$commander.get('danbooru')._usage;
+  const group = await send('alice', '<at id="bot"/> anime help', false);
+  assert.match(sent.pop(), /!danbooru posts scenery --page 2/);
+  assert.match(await usage(group), /!danbooru search 初音/);
+  const direct = await send('alice', 'danbooru search');
+  assert.match(sent.pop(), /\?danbooru search 初音/);
+  assert.match(await usage(direct), /\?danbooru hatsune_miku/);
+  const explicit = await send('alice', '#danbooru help', false);
+  assert.match(sent.pop(), /#danbooru search 关键词/);
+  assert.match(await usage(explicit), /#danbooru posts scenery/);
+});
+
+test('Koishi-escaped prefixes appear exactly once in replies and command usage', async t => {
+  const { app, send, sent } = await setup(t, { enableBrowse: false }, { prefix: ['&'] });
+  const session = await send('alice', '&amp;danbooru help', false);
+  assert.match(sent.pop(), /&amp;danbooru search 关键词/);
+  const usage = await app.$commander.get('danbooru')._usage(session);
+  assert.match(usage, /&amp;danbooru search 初音/);
+  assert.doesNotMatch(usage, /posts scenery/);
+  await send('alice', '<at id="bot"/> danbooru search', false);
+  assert.match(sent.pop(), /&amp;danbooru search 初音/);
+});
+
+test('follow-up commands avoid an occupied slash alias when Koishi has no prefix', async t => {
+  const { app, send, sent } = await setup(t, {}, {
+    prefix: [''],
+    beforePlugin(ctx) { ctx.command('foreign [args:text]').alias('/danbooru').action(() => 'foreign'); },
+  });
+  await send('alice', '/danbooru help', false);
+  assert.equal(sent.pop(), 'foreign');
+  const session = await send('alice', 'anime help', false);
+  assert.match(sent.pop(), /\ndanbooru \[标签\]/);
+  assert.doesNotMatch(await app.$commander.get('danbooru')._usage(session), /\/danbooru/);
+  await send('alice', 'danbooru search', false);
+  assert.match(sent.pop(), /例如 danbooru search 初音/);
 });

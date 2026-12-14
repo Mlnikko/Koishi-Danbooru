@@ -158,7 +158,8 @@ function createQueries({ excluded = new Set(), allowedRatings = defaultRatings, 
         await postById(id, excluded, allowedRatings, req);
         const record = await getJson('/posts/' + id + '/artist_commentary.json', undefined, {
           ...req, allowMissing: true, label: '画师自述',
-          validate: row => row && commentaryFields.some(key => Object.hasOwn(row, key))
+          validate: row => row && (!Object.hasOwn(row, 'post_id') || row.post_id === id)
+            && commentaryFields.some(key => Object.hasOwn(row, key))
             && commentaryFields.every(key => row[key] == null || typeof row[key] === 'string'),
         });
         if (!record) return;

@@ -24,7 +24,7 @@ async function setup(t, respond = assert.fail, config = {}) {
   app.plugin(plugin, config);
   t.after(() => app.stop());
   await app.start();
-  return { api: app.danbooru, calls };
+  return { app, api: app.danbooru, calls };
 }
 
 test('structured search preserves page positions and can be used with browse commands disabled', async t => {
@@ -100,6 +100,23 @@ test('directory, commentary and count results stay structured and nested data is
   routes['/posts/42.json'] = { ...post, tag_string: 'furry' };
   await assert.rejects(api.posts.commentary(42), failure('FILTERED'));
   assert.equal(calls.at(-1).pathname, '/posts/42.json');
+});
+
+test('only matching commentary reaches the cache shared by the service and chat', async t => {
+  const ids = [41, null, '42', 42];
+  const { app, api, calls } = await setup(t, path => {
+    if (path === '/posts/42.json') return post;
+    if (path === '/posts/42/artist_commentary.json') return { ...commentary, post_id: ids.shift() };
+    assert.fail(path);
+  });
+  for (let i = 0; i < 3; i++) await assert.rejects(api.posts.commentary(42), failure('INVALID_RESPONSE'));
+  assert.deepEqual(await api.posts.commentary(42), { ...commentary, post_id: 42 });
+
+  const command = app.$commander.get('danbooru.commentary');
+  const session = { isDirect: true, userId: 'alice', selfId: 'bot' };
+  assert.equal(await command.execute({ session, args: ['42'] }), 'A &amp; B\nA &lt; B');
+  assert.equal(calls.filter(url => url.pathname === '/posts/42/artist_commentary.json').length, 4);
+  assert.equal(calls.filter(url => url.pathname === '/posts/42.json').length, 5);
 });
 
 test('random metadata skips unsuitable results without downloading and rechecks visibility on media.get', async t => {

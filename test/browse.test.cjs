@@ -80,6 +80,18 @@ test('post commands require a current public allowed post before fetching commen
   assert.equal(calls.mock.callCount(), 4);
 });
 
+test('info shows dimensions only when both sides are positive', async t => {
+  let size;
+  gallery(t, () => ({ ...allowed, ...size }));
+  const heading = async () => (await browse('info 42', excluded)).split('\n')[0];
+  for (size of [{ image_width: 800 }, { image_height: 600 },
+    { image_width: 0, image_height: 600 }, { image_width: 800, image_height: 0 }]) {
+    assert.equal(await heading(), 'Danbooru 图号 42 · G');
+  }
+  size = { image_width: 800, image_height: 600 };
+  assert.equal(await heading(), 'Danbooru 图号 42 · G · 800×600');
+});
+
 test('pool members retain collection order and missing pools stop at metadata', async t => {
   gallery(t, (path, params) => {
     if (path === '/pools/8.json') return { id: 8, name: 'Scenery' };

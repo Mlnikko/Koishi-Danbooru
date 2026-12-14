@@ -37,12 +37,12 @@ export const Config: Schema<Config>;
 export interface DanbooruPost {
   id: number;
   rating: Rating;
-  tag_string?: string;
+  tag_string?: string | null;
   tag_string_artist?: string;
   tag_string_character?: string;
   tag_string_copyright?: string;
-  file_url?: string;
-  large_file_url?: string;
+  file_url?: string | null;
+  large_file_url?: string | null;
   file_ext?: string;
   file_size?: number;
   image_width?: number;
@@ -99,6 +99,7 @@ export interface PostItem extends DanbooruPost {
 }
 
 export interface ArtistCommentary {
+  post_id?: number;
   original_title?: string | null;
   original_description?: string | null;
   translated_title?: string | null;

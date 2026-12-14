@@ -42,8 +42,9 @@ async function countPosts(q) {
 }
 
 function postInfo(post, root) {
+  const dimensions = post.image_width > 0 && post.image_height > 0 && post.image_width + '×' + post.image_height;
   return [
-    line('Danbooru 图号 ' + post.id, post.rating.toUpperCase(), post.file_ext, post.image_width && post.image_width + '×' + post.image_height),
+    line('Danbooru 图号 ' + post.id, post.rating.toUpperCase(), post.file_ext, dimensions),
     line(Number.isFinite(post.score) && '评分 ' + post.score, Number.isFinite(post.fav_count) && '收藏 ' + post.fav_count, post.created_at?.slice(0, 10)),
     post.tag_string_artist && '画师 ' + brief(post.tag_string_artist),
     post.tag_string_character && '角色 ' + brief(post.tag_string_character),

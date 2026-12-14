@@ -132,6 +132,9 @@ async function readArtwork(art, excludedTags, options = {}, legacyRatings = defa
     if (strict) throw new DanbooruError(art == null ? 'NOT_FOUND' : 'FILTERED');
     return;
   }
+  // Callers may reuse the post object while the download or its fallback is in flight.
+  const id = art.id;
+  const description = caption(art, client);
   const limit = client?.maxImageSize ?? maxImageBytes;
   const urls = [art.large_file_url, art.file_url].filter(url => {
     if (typeof url !== 'string' || !mediaUrl.test(url)) return false;
@@ -145,7 +148,7 @@ async function readArtwork(art, excludedTags, options = {}, legacyRatings = defa
   for (const url of new Set(urls)) {
     try {
       // Only the transfer is shared. Policy, caption and mutable bytes belong to the caller.
-      const image = await share(client?.mediaRequests, art.id + ' ' + url, deadline, end, (until, abandoned) =>
+      const image = await share(client?.mediaRequests, id + ' ' + url, deadline, end, (until, abandoned) =>
         request(url, until, response => readImage(response, limit), 'image/*', {
           client, abandoned, allowMissing: true, attemptTimeoutMs: client?.timeoutMs ?? 15_000,
         }));
@@ -153,7 +156,7 @@ async function readArtwork(art, excludedTags, options = {}, legacyRatings = defa
       if (image) {
         const bytes = Buffer.alloc(image.bytes.length);
         image.bytes.copy(bytes);
-        return { bytes, mime: image.mime, id: art.id, caption: caption(art, client) };
+        return { bytes, mime: image.mime, id, caption: description };
       }
     } catch (err) {
       if (url === urls.at(-1) || !retryable(err.cause) || performance.now() >= deadline) throw err;

@@ -1,6 +1,7 @@
 'use strict';
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
+const { getEventListeners } = require('node:events');
 const { setImmediate: nextTurn } = require('node:timers/promises');
 const {
   createGalleryClient, createTtlCache, getJson, readArtwork, fetchPopular,
@@ -170,6 +171,19 @@ test('dispose interrupts ignored aborts, shared lookups and queued media without
   assert.equal(cache.get('https://danbooru.donmai.us/tags.json'), undefined);
 });
 
+test('only the last caller timing out during retry backoff releases the slot', async t => {
+  const client = createGalleryClient({ concurrency: 1, maxQueue: 0 });
+  const cache = createTtlCache();
+  t.after(() => client.dispose());
+  const network = t.mock.method(globalThis, 'fetch', async () => Response.json('next'));
+  network.mock.mockImplementationOnce(() => new Response(null, { status: 503 }));
+  const lookup = ms => getJson('/retry.json', {}, { client, cache, deadline: performance.now() + ms });
+  await Promise.all([20, 60].map(ms => assert.rejects(lookup(ms), { code: 'TIMEOUT' })));
+  assert.equal(await getJson('/next.json', {}, { client }), 'next');
+  assert.equal(network.mock.callCount(), 2);
+  assert.equal(getEventListeners(client.signal, 'abort').length, 0);
+});
+
 test('dispose during retry backoff cancels the retry and original image fallback', async t => {
   const client = createGalleryClient();
   const network = t.mock.method(globalThis, 'fetch', async () => new Response(null, { status: 503 }));
@@ -215,6 +229,7 @@ test('temporary preview failure falls back to an eligible original, while 403 an
     url === post.file_url ? new Response(jpeg) : new Response(null, { status }));
   assert.deepEqual((await readArtwork(post, new Set(), { client })).bytes, jpeg);
   assert.equal(network.mock.calls.at(-1).arguments[0], post.file_url);
+  assert.equal(getEventListeners(client.signal, 'abort').length, 0);
   for (status of [403, 429]) {
     const before = network.mock.callCount();
     await assert.rejects(readArtwork(post, new Set(), { client }), err => err.cause?.status === status);
@@ -244,6 +259,26 @@ test('media transfers merge in flight and isolate policy, captions, deadlines an
   const fresh = await readArtwork(post, new Set(), { client });
   assert.equal(fresh.mime, 'image/png');
   assert.equal(network.mock.callCount(), 2);
+});
+
+test('reusing a post during a shared download preserves the original caption and fallback key', async t => {
+  const client = createGalleryClient({ showRating: true });
+  t.after(() => client.dispose());
+  const network = t.mock.method(globalThis, 'fetch', async url =>
+    url === post.file_url ? new Response(jpeg) : new Response(null, { status: 404 }));
+  const mutable = { ...post, tag_string_artist: 'blue_sky', pixiv_id: 123 };
+  const first = readArtwork(mutable, new Set(), { client });
+  const second = readArtwork({ ...post, source: 'https://x.com/test/status/456' }, new Set(), { client });
+  Object.assign(mutable, {
+    id: 99, rating: 'e', tag_string_artist: 'other', pixiv_id: 999,
+    large_file_url: null, file_url: 'https://cdn.donmai.us/original/other.jpg', file_size: 9_000_000,
+  });
+  const [a, b] = await Promise.all([first, second]);
+  assert.equal(a.id, post.id);
+  assert.equal(a.caption, '画师 blue sky · Pixiv 作品 123 · Danbooru 图号 42 · 分级 G');
+  assert.equal(b.caption, 'X 帖文 456 · Danbooru 图号 42 · 分级 G');
+  assert.deepEqual(a.bytes, jpeg);
+  assert.deepEqual(network.mock.calls.map(call => call.arguments[0]), [post.large_file_url, post.file_url]);
 });
 
 test('original preference, media byte limits and per-instance caption options apply to fallbacks', async t => {

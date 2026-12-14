@@ -1,5 +1,4 @@
 'use strict';
-const { setTimeout: delay } = require('node:timers/promises');
 const { DanbooruError, requestError } = require('./errors.cjs');
 const { cachedJson } = require('./cache.cjs');
 const { isPost } = require('./policy.cjs');
@@ -86,12 +85,31 @@ function createGalleryClient({
   };
 }
 
+// Both transfers and retry delays must stop on disposal or when their last caller leaves.
+function watchCancellation(client, abandoned, cancel) {
+  client?.signal.addEventListener('abort', cancel, { once: true });
+  abandoned?.addEventListener('abort', cancel, { once: true });
+  return () => {
+    client?.signal.removeEventListener('abort', cancel);
+    abandoned?.removeEventListener('abort', cancel);
+  };
+}
+
+function waitForRetry(ms, client, abandoned) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => { unwatch(); resolve(); }, ms);
+    const unwatch = watchCancellation(client, abandoned, event => {
+      clearTimeout(timer);
+      unwatch();
+      reject(event.target.reason);
+    });
+  });
+}
+
 async function runAttempt(timeoutMs, client, abandoned, task) {
   const controller = new AbortController();
   const { signal } = controller;
-  const cancel = event => controller.abort(event.target.reason);
-  client?.signal.addEventListener('abort', cancel, { once: true });
-  abandoned?.addEventListener('abort', cancel, { once: true });
+  const unwatch = watchCancellation(client, abandoned, event => controller.abort(event.target.reason));
   const timer = setTimeout(() => controller.abort(new DOMException('请求超时', 'TimeoutError')), timeoutMs);
   try {
     // Settle callers promptly even when the transport ignores cancellation.
@@ -99,8 +117,7 @@ async function runAttempt(timeoutMs, client, abandoned, task) {
     return await Promise.race([stopped, task(signal)]);
   } finally {
     clearTimeout(timer);
-    client?.signal.removeEventListener('abort', cancel);
-    abandoned?.removeEventListener('abort', cancel);
+    unwatch();
   }
 }
 
@@ -146,7 +163,7 @@ function request(url, deadline, read, accept, { client, abandoned, allowMissing 
         if (!retryable(err) || attempt >= 2 || performance.now() + wait >= deadline) {
           throw requestError(host, err);
         }
-        await delay(wait, undefined, { signal: client?.signal });
+        await waitForRetry(wait, client, abandoned);
       }
     }
   }

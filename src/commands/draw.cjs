@@ -5,10 +5,7 @@ const { queryFailure, DanbooruError } = require('../gallery/errors.cjs');
 const { tagNamePattern, defaultExcludedTags, selectRandom, suggestTags } = require('../gallery/random.cjs');
 const { deliverResult } = require('../delivery/koishi.cjs');
 const { browseCommands, runBrowseCommand } = require('./browse.cjs');
-
-function commandName(session) {
-  return (session?.stripped?.prefix || '/') + 'danbooru';
-}
+const { commandName } = require('./prefix.cjs');
 
 function resolveExcluded(options = {}) {
   if (options.excluded instanceof Set) return options.excluded;

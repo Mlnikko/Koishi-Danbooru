@@ -1,7 +1,8 @@
 'use strict';
-const { Argv } = require('koishi');
+const { Argv, h } = require('koishi');
 const { handleDraw, handleSearch, handleBrowse } = require('./draw.cjs');
 const { browseCommands } = require('./browse.cjs');
+const { commandName } = require('./prefix.cjs');
 
 function parseTagOptions(cmd, paged) {
   const parse = cmd.parse;
@@ -60,9 +61,12 @@ function registerCommands(ctx, logger, options) {
   }
   addAliases(root, '/danbooru');
   for (const alias of aliases) addAliases(root, alias, '/' + alias);
-  root.usage('随机抽取 Danbooru 插画。示例：/danbooru hatsune_miku -snow、/danbooru search 初音'
-    + (enableBrowse ? '、/danbooru posts scenery --page 2' : ''))
-    .action(guardAction((argv, tags) => handleDraw(argv.session, logger, tags, options)));
+  root.usage(session => {
+    const name = h.escape(commandName(session));
+    return `随机抽取 Danbooru 插画。示例：${name} hatsune_miku -snow、${name} search 初音`
+      + (enableBrowse ? `、${name} posts scenery --page 2` : '');
+  });
+  root.action(guardAction((argv, tags) => handleDraw(argv.session, logger, tags, options)));
   ctx.effect(() => parseTagOptions(root));
 
   const searchCmd = root.subcommand('.search [...keyword]', '按关键词查找可用标签', commandConfig)
