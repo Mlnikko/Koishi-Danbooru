@@ -6,7 +6,7 @@
 
 ## 接入方式
 
-下表帮助现有调用方选择接口。已发布的 `0.1.3` 仅提供旧方法。需要兼容该版本时，先检查 `danbooru.posts?.search` 是否可用，避免直接在旧包上导入或判断 `DanbooruError`。
+下表帮助现有调用方选择接口。分组 API 与 `DanbooruError` 从 `0.1.4` 起提供。`0.1.3` 仅提供旧方法。需要兼容该版本时，先检查 `danbooru.posts?.search` 是否可用，避免直接在旧包上导入或判断 `DanbooruError`。
 
 | 目的 | 分组方法 | 旧接口的区别 |
 | --- | --- | --- |
@@ -51,7 +51,7 @@ export function apply(ctx: Context) {
 | `posts.get(id)` | 重新获取匿名可见的作品资料并核对过滤条件 |
 | `posts.random({ tags })` | 随机作品资料，省略参数即无指定标签。数组中最多两个不同标签，支持 `-snow`，最多检查三个候选，不下载图片 |
 | `posts.count(tags?)` | 站点计数，含本地筛掉的作品 |
-| `posts.commentary(id)` | 先重新核对作品，随后返回画师自述。可展示的作品缺少自述时返回 `undefined` |
+| `posts.commentary(id)` | 先重新核对作品，随后返回画师自述。可展示的作品缺少自述时返回 `undefined`。响应中如有 `post_id`，必须与请求图号一致，否则抛出 `INVALID_RESPONSE` |
 | `tags.search(options?)` | `Page<DanbooruTag>` |
 | `tags.suggest(keyword)` | 最多五个可用于抽图的标签，关键词最长 170 字符 |
 | `tags.related(tag)` | 关联标签字符串数组，去除查询标签自身 |
@@ -71,7 +71,7 @@ export function apply(ctx: Context) {
 
 - `tag_string_artist` 是站点画师标签。列表中的 `artist` 取自该字段，不做昵称解析。需要完整资料时调用 `posts.get(id)`。
 - 两个文件地址可能仅有一个可用。处理 `file_url` 和 `large_file_url` 时兼容缺失和 `null`，例如 `post.large_file_url ?? post.file_url`。旧 `popular()` 还可能包含缺少 `tag_string` 或其值为 `null` 的记录。
-- `media.get(id)` 重新核对资料。`media.read(post)` 和旧 `readArtwork(post)` 信任调用方提供的快照，等待下载时请勿修改或复用该对象。`bytes` 为 Node.js `Buffer`，`mime` 为 `image/jpeg` 或 `image/png`。
+- `media.get(id)` 重新核对资料。`media.read(post)` 和旧 `readArtwork(post)` 在下载前按传入的作品资料固定图号、候选地址与说明，后续修改传入对象不会改变返回结果。`bytes` 为 Node.js `Buffer`，`mime` 为 `image/jpeg` 或 `image/png`。
 
 ## 失败处理
 
