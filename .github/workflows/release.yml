@@ -39,32 +39,15 @@ jobs:
           test "$VERSION" = "$LOCK_ROOT_VERSION"
           git merge-base --is-ancestor HEAD refs/remotes/origin/main
       - run: npm ci --ignore-scripts
-      - run: npm test
-      - if: matrix.os == 'ubuntu-latest' && matrix.node-version == 22
-        name: Pack and start in an isolated Koishi instance
-        shell: bash
+      - run: npm run check
+      - if: matrix.os == 'ubuntu-latest' && matrix.node-version == 20
+        name: Check commands and service against the minimum supported Koishi
         run: |
-          mkdir -p "$RUNNER_TEMP/package" "$RUNNER_TEMP/smoke"
-          npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP/package"
-          cd "$RUNNER_TEMP/smoke"
-          npm init --yes >/dev/null
-          npm install --ignore-scripts --no-audit --no-fund "$RUNNER_TEMP"/package/*.tgz koishi@4.18.11
-          node --input-type=commonjs <<'NODE'
-          const assert = require('node:assert/strict');
-          const { App, Context } = require('koishi');
-          (async () => {
-            const app = new App();
-            const fork = app.plugin(require('koishi-plugin-danbooru'), {});
-            await app.start();
-            try {
-              assert.ok(fork.isActive);
-              assert.ifError(fork.runtime.error);
-              assert.ok(app.danbooru);
-              assert.ok(Reflect.getOwnPropertyDescriptor(app.get('danbooru'), Context.current)?.value);
-              assert.ok(app.$commander.get('danbooru.posts'));
-            } finally { await app.stop(); }
-          })().catch(err => { console.error(err); process.exitCode = 1; });
-          NODE
+          npm install --no-save --ignore-scripts --no-audit --no-fund koishi@4.18.0
+          node --test test/config.test.cjs test/plugin.test.cjs test/service.test.cjs
+      - if: matrix.os == 'ubuntu-latest' && matrix.node-version == 22
+        name: Verify the installable tarball and TypeScript consumer
+        run: npm run check:package -- "$RUNNER_TEMP/package"
       - if: matrix.os == 'ubuntu-latest' && matrix.node-version == 22
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
