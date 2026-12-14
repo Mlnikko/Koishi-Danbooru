@@ -14,7 +14,7 @@
 
 ## 新增聊天命令或配置
 
-浏览命令在 `src/commands/browse.cjs` 的 `command()` 表登记。处理函数从 `q.api` 读取数据，回复里使用 `q.root` 拼接命令。注册、分页选项、标签保留字和帮助从同一张表生成。不要在抽图处理函数中直接执行子命令，以免绕过 Koishi 的权限检查。
+浏览命令在 `src/commands/browse.cjs` 的 `command()` 表登记。必填文本传入 `Boolean` 校验，正整数编号用 `isId`，可选文本省略校验器。帮助文案只负责展示。处理函数从 `q.api` 读取数据，回复里使用 `q.root` 拼接命令。不要在抽图处理函数中直接执行子命令，以免绕过 Koishi 的权限检查。
 
 用 `test/plugin.test.cjs` 的测试 Bot 运行空格、点号、别名、自定义前缀和帮助，验证未授权访问的图库请求数为零。分页同时检查前后置选项、重复页码、负标签和引号。需要新增配置时，在 `src/config.cjs` 的对应分组定义 Schema，沿用扁平字段。同步 `resolveConfig`、入口传参、声明、README 和 `test/config.test.cjs`。覆盖显式 `false` 和空数组。
 

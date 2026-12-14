@@ -54,7 +54,7 @@ export function apply(ctx: Context) {
 | `posts.commentary(id)` | 先重新核对作品，随后返回画师自述。可展示的作品缺少自述时返回 `undefined`。响应中如有 `post_id`，必须与请求图号一致，否则抛出 `INVALID_RESPONSE` |
 | `tags.search(options?)` | `Page<DanbooruTag>` |
 | `tags.suggest(keyword)` | 最多五个可用于抽图的标签，关键词最长 170 字符 |
-| `tags.related(tag)` | 关联标签字符串数组，去除查询标签自身 |
+| `tags.related(tag)` | 去掉首尾空白后查询，返回的关联标签数组会忽略大小写排除原标签 |
 | `artists.search(options?)` · `artists.get(id, options?)` | 画师分页，或带 `urls: Page<string>` 的画师详情 |
 | `pools.search(options?)` · `pools.get(id, options?)` | 图集分页，或带 `posts: Page<PostItem>` 的图集详情。保留图集顺序 |
 | `rankings.popular(options?)` | 过滤后的评分榜，附 `date` 和 `scale`。支持 `day`、`week`、`month`，默认 `day` |
@@ -70,6 +70,7 @@ export function apply(ctx: Context) {
 ## 作品字段与下载
 
 - `tag_string_artist` 是站点画师标签。列表中的 `artist` 取自该字段，不做昵称解析。需要完整资料时调用 `posts.get(id)`。
+- 作品列表保留上游提供的 `pixiv_id` 和 `source`。`media.read(item)` 可直接生成来源说明，无需另外请求详情。
 - 两个文件地址可能仅有一个可用。处理 `file_url` 和 `large_file_url` 时兼容缺失和 `null`，例如 `post.large_file_url ?? post.file_url`。旧 `popular()` 还可能包含缺少 `tag_string` 或其值为 `null` 的记录。
 - `media.get(id)` 重新核对资料。`media.read(post)` 和旧 `readArtwork(post)` 在下载前按传入的作品资料固定图号、候选地址与说明，后续修改传入对象不会改变返回结果。`bytes` 为 Node.js `Buffer`，`mime` 为 `image/jpeg` 或 `image/png`。
 
@@ -92,7 +93,7 @@ export function apply(ctx: Context) {
 ## 旧接口
 
 - `config` 保持只读快照，包含 `ratings`、`excludedTags`、`enableBrowse`。`tagNamePattern` 用于检查单个标签，`isAllowed(post)` 只判断内容策略，不保证文件可下载。
-- `searchTags(keyword)` 返回带 `/danbooru` 示例的纯文本。`random(tags?)` 与 `browse(input)` 返回图片对象或纯文本。`browse('posts sky -p 2')` 仍支持文本分页。
+- `searchTags(keyword)` 返回带 `/danbooru` 示例的纯文本。`random(tags?)` 与 `browse(input)` 返回图片对象或纯文本。`browse('posts sky -p 2')` 与聊天命令共用页码规则，只接受 1～1000 的十进制整数，不带前导零。
 - `getPost(id)` 在作品不存在、不可见或被过滤时返回 `undefined`。`readArtwork(post, deadline?)` 在作品被过滤或没有可用图片时返回 `undefined`，网络故障等错误仍可能抛出。可选截止时间是以毫秒计的绝对 `performance.now()` 时间戳。
 - `popular(date?, scale?, limit?, page?)` 返回原始榜单副本，默认 10 条，**可能包含未通过筛选的作品**。面向用户展示时优先用 `rankings.popular()`。
 - `lastClosedChart(timestamp)` 接收 Unix 毫秒时间戳。`formatError(error, allowSyntax?)` 生成可读提示，第二个参数允许显示查询语法提示。

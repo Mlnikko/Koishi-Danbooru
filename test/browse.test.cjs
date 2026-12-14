@@ -22,7 +22,8 @@ function gallery(t, handler) {
 
 test('malformed ids, dates, page numbers and unknown commands do not reach the gallery', async t => {
   const network = gallery(t, assert.fail);
-  for (const cmd of ['post ../1', 'info 0', 'commentary 9007199254740992', 'popular 2025-02-29',
+  for (const cmd of ['post', 'info', 'commentary', 'related', 'wiki', 'artist -p 1', 'pool --page=3',
+    'post ../1', 'info 0', 'commentary 9007199254740992', 'popular 2025-02-29',
     'viewed week', 'hot 2024-01-12 extra', 'posts sky --page -1', 'posts sky --page',
     'posts -p 2 -p 3 sky', 'posts sky --page 2 -p 3', 'posts --page 1001', 'count --page 2']) {
     assert.match(await browse(cmd, excluded), /用法/, cmd);

@@ -58,14 +58,18 @@ function attachTestUsers(ctx) {
 }
 
 test('dot, space and alias invocations honor the same Koishi subcommand permissions', async t => {
-  const { app, send, sent } = await setup(t, {}, { beforePlugin: attachTestUsers });
+  // Without a slash prefix Koishi must resolve dotted names through the root alias.
+  const { app, send, sent } = await setup(t, {}, { prefix: [''], beforePlugin: attachTestUsers });
   const requests = [];
   t.mock.method(globalThis, 'fetch', async input => {
     requests.push(new URL(input).pathname);
     return Response.json([]);
   });
   for (const [name, endpoint] of [['posts', '/posts.json'], ['search', '/autocomplete.json']]) {
-    app.$commander.get('danbooru.' + name).config.permissions = ['authority:3'];
+    const sub = app.$commander.get('danbooru.' + name);
+    assert.ok(!app.$commander.get('/danbooru.' + name));
+    assert.ok(app.$commander.resolve('/danbooru.' + name) === sub);
+    sub.config.permissions = ['authority:3'];
     for (const prefix of ['/danbooru.', '/danbooru ', '/anime.', '/anime ']) {
       const input = prefix + name + ' scenery';
       await send('alice', input);
@@ -101,6 +105,29 @@ test('Koishi checks the page option before any lookup for each supported flag po
   await send('alice', '/danbooru.posts scenery');
   await send('admin', '/danbooru posts scenery -p 2');
   assert.deepEqual(pages, ['1', '2']);
+});
+
+test('chat and legacy browse accept only decimal page numbers from 1 to 1000', async t => {
+  const { app, send, sent } = await setup(t);
+  const pages = [];
+  t.mock.method(globalThis, 'fetch', async input => {
+    pages.push(new URL(input).searchParams.get('page'));
+    return Response.json([]);
+  });
+  for (const flag of ['-p 1e2', '--page=0x10', '-p 02', '--page +2', '-p 2.0', '-p 1_000',
+    '--page= 2', '-p', '-p 0', '--page 1001', '--page=2 -p 3']) {
+    const query = 'posts sky ' + flag;
+    await send('alice', '/danbooru ' + query);
+    const usage = await app.danbooru.browse(query);
+    assert.match(usage, /^用法/, flag);
+    assert.equal(sent.pop(), usage, flag);
+  }
+  assert.deepEqual(pages, []);
+  for (const query of ['posts -p 1 sky', 'posts sky --page=1000']) {
+    await send('alice', '/danbooru ' + query);
+    assert.equal(sent.pop(), await app.danbooru.browse(query));
+  }
+  assert.deepEqual(pages, ['1', '1', '1000', '1000']);
 });
 
 test('custom prefixes, negative tags and duplicate pagination use the same parser', async t => {
@@ -686,6 +713,7 @@ test('follow-up commands avoid an occupied slash alias when Koishi has no prefix
   assert.equal(sent.pop(), 'foreign');
   const session = await send('alice', 'anime help', false);
   assert.match(sent.pop(), /\ndanbooru \[标签\]/);
+  assert.ok(!app.$commander.available(session).some(name => name.startsWith('/danbooru.')));
   assert.doesNotMatch(await app.$commander.get('danbooru')._usage(session), /\/danbooru/);
   await send('alice', 'danbooru search', false);
   assert.match(sent.pop(), /例如 danbooru search 初音/);

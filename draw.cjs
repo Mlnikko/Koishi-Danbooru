@@ -1,9 +1,12 @@
 'use strict';
-const { fetchPopular } = require('./src/gallery/client.cjs');
-const { readArtwork } = require('./src/gallery/media.cjs');
+const draw = require('./src/commands/draw.cjs');
+const { fetchPopular, readArtwork } = require('./gallery.cjs');
 
 module.exports = {
-  ...require('./src/commands/draw.cjs'),
+  ...draw,
+  searchTags(keyword, excluded, options) {
+    return draw.searchTags(keyword, excluded, typeof options?.get === 'function' ? { cache: options } : options);
+  },
   readArtwork,
   fetchDailyTopTen: date => fetchPopular(date, 'day', 10),
 };

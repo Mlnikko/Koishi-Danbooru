@@ -125,8 +125,7 @@ function caption(art, client) {
   ].filter(Boolean).join(' · ');
 }
 
-async function readArtwork(art, excludedTags, options = {}, legacyRatings = defaultRatings) {
-  const { client, allowedRatings = legacyRatings, strict } = options ?? {};
+async function readArtwork(art, excludedTags, { client, allowedRatings = defaultRatings, strict, deadline: requested } = {}) {
   client?.signal.throwIfAborted();
   if (!allowedArtwork(art, excludedTags, allowedRatings)) {
     if (strict) throw new DanbooruError(art == null ? 'NOT_FOUND' : 'FILTERED');
@@ -142,8 +141,7 @@ async function readArtwork(art, excludedTags, options = {}, legacyRatings = defa
   });
   if (client?.imagePreference === 'original') urls.reverse();
   const end = defaultDeadline(client);
-  const requested = typeof options === 'number' ? options : options?.deadline ?? end;
-  const deadline = client ? Math.min(requested, end) : requested;
+  const deadline = client ? Math.min(requested ?? end, end) : requested ?? end;
   let firstError;
   for (const url of new Set(urls)) {
     try {

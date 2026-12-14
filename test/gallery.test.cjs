@@ -1,7 +1,7 @@
 'use strict';
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { getEventListeners } = require('node:events');
+const { getEventListeners, getMaxListeners } = require('node:events');
 const { setImmediate: nextTurn } = require('node:timers/promises');
 const {
   createGalleryClient, createTtlCache, getJson, readArtwork, fetchPopular,
@@ -81,6 +81,30 @@ test('parallel and cached consumers validate the same URL independently', async 
   assert.deepEqual(await lookup(Array.isArray), [post]);
   assert.deepEqual(await lookup(Array.isArray), [post]);
   assert.equal(network.mock.callCount(), 2);
+});
+
+test('both draw entry signatures reuse the same tag cache', async t => {
+  const { searchTags } = require('../draw.cjs');
+  const cache = createTtlCache();
+  const network = t.mock.method(globalThis, 'fetch', async () => Response.json([{ value: 'sky' }]));
+  for (const options of [cache, cache, { cache }]) {
+    assert.match(await searchTags('sky', new Set(), options), /\/danbooru sky$/);
+  }
+  assert.equal(network.mock.callCount(), 1);
+});
+
+test('all 16 active transfers can watch instance cancellation and release their listeners', async t => {
+  const concurrency = 16;
+  const baseline = getMaxListeners(new AbortController().signal);
+  const client = createGalleryClient({ concurrency });
+  t.after(() => client.dispose());
+  assert.equal(getMaxListeners(client.signal), baseline ? Math.max(baseline, concurrency) : 0);
+  assert.equal(getMaxListeners(new AbortController().signal), baseline);
+  t.mock.method(globalThis, 'fetch', async () => Response.json([]));
+  const pending = Array.from({ length: concurrency }, (_, i) => getJson('/tags.json', { i }, { client }));
+  assert.equal(getEventListeners(client.signal, 'abort').length, concurrency);
+  await Promise.all(pending);
+  assert.equal(getEventListeners(client.signal, 'abort').length, 0);
 });
 
 test('structured request failures preserve the HTTP status and support legacy formatError calls', async t => {

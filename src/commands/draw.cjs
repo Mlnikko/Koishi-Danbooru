@@ -1,6 +1,4 @@
 'use strict';
-const { h } = require('koishi');
-const { defaultRatings } = require('../gallery/policy.cjs');
 const { queryFailure, DanbooruError } = require('../gallery/errors.cjs');
 const { tagNamePattern, defaultExcludedTags, selectRandom, suggestTags } = require('../gallery/random.cjs');
 const { deliverResult } = require('../delivery/koishi.cjs');
@@ -40,18 +38,11 @@ async function randomArtwork(tags, excludedTags, allowedRatings, client, root = 
   }
 }
 
-function drawOnlyHelp(allowedRatings, root) {
-  return [
-    'Danbooru 抽图命令',
-    '当前作品分级 ' + (allowedRatings.join('、').toUpperCase() || '全部关闭'),
-    root + ' [标签]  随机抽图（最多两个标签，加 - 可排除）',
-    root + ' search 关键词  查找可用标签',
-  ].join('\n');
-}
-
-async function runQuery(logger, client, allowSyntax, fn) {
+async function reply(session, logger, options, query, allowSyntax = false) {
+  const { client } = options;
   try {
-    return await fn();
+    const result = await query(resolveExcluded(options), commandName(session));
+    return deliverResult(session, logger, result, client);
   } catch (err) {
     if (client?.signal.aborted) return;
     logger?.warn('Danbooru 图库查询失败：' + err.message);
@@ -59,34 +50,21 @@ async function runQuery(logger, client, allowSyntax, fn) {
   }
 }
 
-async function handleSearch(session, logger, keyword = '', options = {}) {
-  const excluded = resolveExcluded(options);
-  return runQuery(logger, options.client, false, async () => {
-    return h.escape(await searchTags(keyword, excluded, { ...options, root: commandName(session) }));
-  });
+function handleSearch(session, logger, keyword = '', options = {}) {
+  return reply(session, logger, options, (excluded, root) => searchTags(keyword, excluded, { ...options, root }));
 }
 
-async function handleBrowse(session, logger, subcommand, rawArgs = '', options = {}) {
-  const { allowedRatings = defaultRatings, enableBrowse = true, client } = options;
-  const root = commandName(session);
-  const key = String(subcommand || '').trim().toLowerCase();
-  if (!enableBrowse) {
-    return h.escape(key === 'help' ? drawOnlyHelp(allowedRatings, root) : '图库浏览功能未启用。');
-  }
-  const excluded = resolveExcluded(options);
-  const result = await runQuery(logger, client, true, () =>
-    runBrowseCommand(key, rawArgs.trim(), excluded, allowedRatings, { ...options, root }));
-  return deliverResult(session, logger, result, client);
+function handleBrowse(session, logger, subcommand, rawArgs = '', options = {}) {
+  return reply(session, logger, options, (excluded, root) =>
+    runBrowseCommand(subcommand, rawArgs, excluded, options.allowedRatings, { ...options, root }), true);
 }
 
-async function handleDraw(session, logger, value = '', options = {}) {
-  const { allowedRatings = defaultRatings, client } = options;
+function handleDraw(session, logger, value = '', options = {}) {
   const input = value.trim();
   if (/^help(?:\s|$)/i.test(input)) return handleBrowse(session, logger, 'help', '', options);
-  const excluded = resolveExcluded(options);
   const tags = input ? input.split(/\s+/) : [];
-  const result = await runQuery(logger, client, false, () => randomArtwork(tags, excluded, allowedRatings, client, commandName(session)));
-  return deliverResult(session, logger, result, client);
+  return reply(session, logger, options, (excluded, root) =>
+    randomArtwork(tags, excluded, options.allowedRatings, options.client, root));
 }
 
 module.exports = {

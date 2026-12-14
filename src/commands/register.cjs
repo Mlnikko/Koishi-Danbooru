@@ -8,16 +8,19 @@ function parseTagOptions(cmd, paged) {
   const parse = cmd.parse;
   function parseTags(input, terminator) {
     const argv = typeof input === 'string' ? Argv.parse(input, terminator) : input;
-    let pages = 0;
+    let pageSeen = false, invalidPage = false;
     for (const token of argv.tokens || []) {
       if (token.quoted) continue;
       // Koishi otherwise reads -highres and -pink_hair as grouped short options.
       if (/^-[^-\s=][^\s=]/.test(token.content)) token.quoted = true;
-      if (paged && /^(?:-p|--page)(?:=|$)/.test(token.content)) pages++;
+      if (paged && /^(?:-p|--page)(?:=|$)/.test(token.content)) {
+        // Koishi keeps the last value and treats "--page= 2" as "--page 2".
+        invalidPage = pageSeen || token.content.endsWith('=');
+        pageSeen = true;
+      }
     }
     const result = parse.call(this, argv);
-    // Koishi normally keeps only the last value. Reject conflicting flags like the service does.
-    if (pages > 1) result.options.page = NaN;
+    if (invalidPage) result.options.page = '';
     return result;
   }
   cmd.parse = parseTags;
@@ -54,13 +57,14 @@ function registerCommands(ctx, logger, options) {
   const root = scope.command?.('danbooru', 'Danbooru 随机抽图与图库浏览', commandConfig);
   if (!root) return;
 
-  function addAliases(cmd, ...names) {
+  // Koishi resolves dotted subcommands through the root alias.
+  function addAliases(...names) {
     const taken = names.find(name => ctx.$commander.get(name));
     if (taken) logger.warn('指令名 ' + taken + ' 已被占用，跳过别名 ' + names.join('、'));
-    else cmd.alias(...names);
+    else root.alias(...names);
   }
-  addAliases(root, '/danbooru');
-  for (const alias of aliases) addAliases(root, alias, '/' + alias);
+  addAliases('/danbooru');
+  for (const alias of aliases) addAliases(alias, '/' + alias);
   root.usage(session => {
     const name = h.escape(commandName(session));
     return `随机抽取 Danbooru 插画。示例：${name} hatsune_miku -snow、${name} search 初音`
@@ -71,14 +75,12 @@ function registerCommands(ctx, logger, options) {
 
   const searchCmd = root.subcommand('.search [...keyword]', '按关键词查找可用标签', commandConfig)
     .action(guardAction((argv, keyword) => handleSearch(argv.session, logger, keyword, options)));
-  addAliases(searchCmd, '/danbooru.search');
   ctx.effect(() => parseTagOptions(searchCmd));
 
   if (!enableBrowse) return;
   for (const spec of browseCommands.values()) {
     const sub = root.subcommand('.' + spec.name + ' [...query]', spec.description, commandConfig);
-    addAliases(sub, '/danbooru.' + spec.name);
-    if (spec.paged) sub.option('page', '-p, --page <page:number> 指定页码（1–1000）');
+    if (spec.paged) sub.option('page', '-p, --page <page:string> 指定页码（1–1000）');
     ctx.effect(() => parseTagOptions(sub, spec.paged));
     sub.action(guardAction((argv, query) => handleBrowse(argv.session, logger, spec.name, query, {
       ...options,

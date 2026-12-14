@@ -42,6 +42,25 @@ test('structured search preserves page positions and can be used with browse com
   assert.match(await api.browse('posts scenery -p 2'), /10\. \/danbooru post 42 · G · a_&_b/);
 });
 
+test('media.read on projected search results preserves the same source credits as media.get', async t => {
+  const rows = [post, { ...post, id: 43, pixiv_id: null, source: 'https://x.com/artist/status/456' }];
+  const { api } = await setup(t, (path, { only }) => {
+    if (path === '/posts.json') {
+      const fields = only.split(',');
+      return rows.map(row => Object.fromEntries(fields.map(key => [key, row[key]])));
+    }
+    if (path === '/sample/42.png') return new Response(png);
+    return rows.find(row => path === '/posts/' + row.id + '.json');
+  });
+  const { items } = await api.posts.search();
+  assert.equal(items.length, 2);
+  for (const item of items) {
+    const { caption } = await api.media.read(item);
+    assert.match(caption, item.id === 42 ? /Pixiv 作品 123/ : /X 帖文 456/);
+    assert.equal(caption, (await api.media.get(item.id)).caption);
+  }
+});
+
 test('filtered rankings and raw legacy popular share the response but never expose the cached rows', async t => {
   const { api, calls } = await setup(t, path => {
     if (path === '/explore/posts/popular.json') return [blocked, post];
@@ -92,7 +111,10 @@ test('directory, commentary and count results stay structured and nested data is
   assert.equal(calls.at(-1).searchParams.get('tags'), 'ordpool:8');
   assert.deepEqual((await api.tags.search()).items, [tag]);
   assert.deepEqual(await api.tags.suggest('sky'), ['sky']);
+  assert.deepEqual(await api.tags.related(' Sky '), ['sunny']);
+  assert.equal(calls.at(-1).searchParams.get('query'), 'Sky');
   assert.deepEqual(await api.tags.related('Sky'), ['sunny']);
+  assert.equal(calls.filter(url => url.pathname === '/related_tag.json').length, 1);
   assert.equal(await api.posts.count(['sky']), 0);
   assert.deepEqual(await api.wiki.get('Blue Sky'), wiki);
   assert.deepEqual(await api.wiki.get(11), wiki);

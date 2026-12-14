@@ -131,62 +131,60 @@ command('popular', '[day|week|month] [日期]', '评分榜', true, explore);
 command('viewed', '[日期]', '浏览榜', true, explore);
 command('hot', '[日期]', '热搜榜', true, explore);
 command('tags', '[关键词]', '查标签', true, directory);
-command('related', '标签', '查关联标签', false, related);
+command('related', '标签', '查关联标签', false, related, Boolean);
 command('artists', '[关键词]', '搜画师', true, directory);
 command('artist', '编号', '画师别名与主页', true, artist, isId);
 command('pools', '[关键词]', '搜图集', true, directory);
 command('pool', '编号', '按图集顺序浏览', true, pool, isId);
-command('wiki', '标题或编号', 'Wiki 正文', false, wiki);
+command('wiki', '标题或编号', 'Wiki 正文', false, wiki, Boolean);
 
-function parseBrowseArgs(rawArgs, spec, explicitPage) {
-  const tokens = rawArgs ? rawArgs.trim().split(/\s+/).filter(Boolean) : [];
+function parseBrowseArgs(rawArgs, spec, page) {
+  const tokens = rawArgs?.match(/\S+/g) ?? [];
   const args = [];
-  let flagPage;
   for (let i = 0; i < tokens.length; i++) {
     const flag = /^(?:--page|-p)(?:=(.*))?$/i.exec(tokens[i]);
     if (!flag) {
       args.push(tokens[i]);
       continue;
     }
-    const value = flag[1] ?? tokens[++i];
-    if (!spec.paged || explicitPage !== undefined || flagPage !== undefined || !isId(value) || Number(value) > 1000) {
-      return { invalid: true };
-    }
-    flagPage = Number(value);
+    if (!spec.paged || page !== undefined) return;
+    page = flag[1] ?? tokens[++i] ?? '';
   }
-  const page = explicitPage ?? flagPage ?? 1;
-  if (!Number.isSafeInteger(page) || page < 1 || page > 1000) return { invalid: true };
-  if (!spec.paged && page !== 1) return { invalid: true };
+  page ??= 1;
+  if (isId(page)) page = Number(page);
+  if (!Number.isInteger(page) || page < 1 || page > 1000 || (!spec.paged && page !== 1)) return;
   const arg = args.join(' ');
-  if (arg.length > 500 || (!spec.usage && arg) || (!arg && spec.usage && !spec.usage.startsWith('['))) {
-    return { invalid: true };
-  }
-  if (spec.validate && !spec.validate(arg)) return { invalid: true };
-  return { arg, page, invalid: false };
+  if (arg.length > 500 || (spec.validate && !spec.validate(arg))) return;
+  return { arg, page };
 }
 
-function browseHelp(allowedRatings = defaultRatings, root = '/danbooru') {
-  return [
-    'Danbooru 图库命令（也支持 danbooru.<子命令>）',
+function browseHelp(allowedRatings = defaultRatings, root = '/danbooru', enableBrowse = true) {
+  const lines = [
+    enableBrowse ? 'Danbooru 图库命令（也支持 danbooru.<子命令>）' : 'Danbooru 抽图命令',
     '当前作品分级 ' + (allowedRatings.join('、').toUpperCase() || '全部关闭'),
-    root + ' [标签] 随机抽图，' + root + ' search 关键词 查标签',
+    root + ' [标签] 随机抽图（最多两个标签，加 - 可排除）',
+    root + ' search 关键词 查找可用标签',
+  ];
+  if (enableBrowse) lines.push(
     ...Array.from(browseCommands.values(), c => c.name + (c.usage ? ' ' + c.usage : '') + '  ' + c.description),
     '在 ' + root + ' 后加上面的子命令。翻页示例 ' + root + ' posts scenery --page 2',
-  ].join('\n');
+  );
+  return lines.join('\n');
 }
 
 async function runBrowseCommand(name, rawArgs, excluded, allowedRatings = defaultRatings, options = {}) {
-  const { page: explicitPage, cache, client, queries, root = '/danbooru' } = options;
+  const { page, cache, client, queries, root = '/danbooru', enableBrowse = true } = options;
   const key = String(name || '').trim().toLowerCase();
-  if (key === 'help') return browseHelp(allowedRatings, root);
+  if (key === 'help') return browseHelp(allowedRatings, root, enableBrowse);
+  if (!enableBrowse) return '图库浏览功能未启用。';
   const spec = browseCommands.get(key);
   if (!spec) return '未知图库子命令。用 ' + root + ' help 查看全部功能，或用 ' + root + ' search 初音 查标签。';
   const usage = '用法 ' + root + ' ' + key + (spec.usage ? ' ' + spec.usage : '') + (spec.paged ? ' [--page 页码]' : '');
-  const parsed = parseBrowseArgs(rawArgs, spec, explicitPage);
-  if (parsed.invalid) return usage;
+  const parsed = parseBrowseArgs(rawArgs, spec, page);
+  if (!parsed) return usage;
   const api = queries ?? createQueries({ excluded, allowedRatings, cache, client });
   try {
-    return await spec.run({ name: key, arg: parsed.arg, page: parsed.page, usage, api, root });
+    return await spec.run({ ...parsed, name: key, usage, api, root });
   } catch (err) {
     if (!(err instanceof DanbooruError)) throw err;
     if (err.code === 'INVALID_QUERY' && !err.status) return usage;

@@ -5,7 +5,7 @@ const { readArtwork } = require('./media.cjs');
 const { selectRandom, suggestTags } = require('./random.cjs');
 const { DanbooruError } = require('./errors.cjs');
 
-const postFields = 'id,rating,tag_string,is_deleted,is_pending,is_banned,tag_string_artist,score,file_url,large_file_url,file_size';
+const postFields = 'id,rating,tag_string,is_deleted,is_pending,is_banned,tag_string_artist,score,pixiv_id,source,file_url,large_file_url,file_size';
 const isId = value => Number.isSafeInteger(value) && value > 0;
 const text = value => typeof value === 'string' && !!value.trim();
 const count = value => Number.isSafeInteger(value) && value >= 0;
@@ -171,6 +171,7 @@ function createQueries({ excluded = new Set(), allowedRatings = defaultRatings, 
       suggest: keyword => suggestTags(keyword, excluded, { client, cache, reserved }),
       async related(query) {
         check(text(query) && query.length <= 500);
+        query = query.trim();
         const result = await getJson('/related_tag.json', { query, limit: 8 }, {
           ...request(), label: '关联标签',
           validate: value => Array.isArray(value?.related_tags) && value.related_tags.every(row => text(row?.tag?.name)),

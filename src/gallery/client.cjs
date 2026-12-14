@@ -1,4 +1,5 @@
 'use strict';
+const { getMaxListeners, setMaxListeners } = require('node:events');
 const { DanbooruError, requestError } = require('./errors.cjs');
 const { cachedJson } = require('./cache.cjs');
 const { isPost } = require('./policy.cjs');
@@ -18,6 +19,9 @@ function createGalleryClient({
 } = {}) {
   const controller = new AbortController();
   const { signal } = controller;
+  // Each active slot watches this signal once. Some Node versions warn after ten.
+  const limit = getMaxListeners(signal);
+  if (limit > 0 && limit < concurrency) setMaxListeners(concurrency, signal);
   const queue = [];
   const cooldowns = new Map();
   let active = 0;
@@ -174,12 +178,7 @@ function defaultDeadline(client) {
   return performance.now() + (client?.timeoutMs ?? defaultQueryTimeoutMs);
 }
 
-function requestOptions(options, allowMissing, cache) {
-  return options && typeof options === 'object' ? options : { deadline: options, allowMissing, cache };
-}
-
-function getJson(pathname, params, options, legacyAllowMissing = false, legacyCache) {
-  const opts = requestOptions(options, legacyAllowMissing, legacyCache);
+function getJson(pathname, params, opts = {}) {
   const { client, allowMissing } = opts;
   const limit = defaultDeadline(client);
   const deadline = client ? Math.min(opts.deadline ?? limit, limit) : opts.deadline ?? limit;
@@ -189,9 +188,9 @@ function getJson(pathname, params, options, legacyAllowMissing = false, legacyCa
     request(url, end, response => response.json(), 'application/json', { allowMissing, client, abandoned }));
 }
 
-async function fetchPopular(date, scale, limit, page = 1, options, legacyCache) {
+async function fetchPopular(date, scale, limit, page = 1, options) {
   const posts = await getJson('/explore/posts/popular.json', { date, scale, limit, page }, {
-    ...requestOptions(options, false, legacyCache),
+    ...options,
     validate: rows => Array.isArray(rows) && rows.every(isPost),
     label: '热门榜列表',
   });
