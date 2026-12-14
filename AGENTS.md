@@ -12,7 +12,7 @@
 | 浏览、详情、分页 | `src/commands/browse.cjs`、`src/gallery/queries.cjs` | `node --test test/browse.test.cjs test/plugin.test.cjs` |
 | 网络、缓存、过滤、媒体、错误 | `src/gallery/`、`index.cjs` 中的 `galleryTransport` | `node --test test/gallery.test.cjs test/service.test.cjs` |
 | QQ 投递、恢复和重试 | `src/daily/`、`src/delivery/qq.cjs` | `node --test test/daily.test.cjs` |
-| 包内容、兼容范围、类型消费 | `package.json`、`package-lock.json`、`scripts/`、`.github/workflows/release.yml` | `npm run check` 和 `npm run check:package` |
+| 包内容、兼容范围、类型消费 | `package.json`、`package-lock.json`、`scripts/`、`.github/workflows/release.yml` | `node --test test/release.test.cjs`、`npm run check` 和 `npm run check:package` |
 
 根目录中五个旧模块保留导入兼容性，业务改动放在 `src/`。按需阅读 [架构](docs/architecture.md)、[服务契约](docs/api.md) 与 [扩展步骤](docs/extending.md)。涉及公开行为时同步[更新记录](docs/changelog.md)，准备发布时使用[发布检查清单](RELEASING.md)。
 
